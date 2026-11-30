@@ -1,0 +1,44 @@
+{
+  "manifestVersion": 2,
+  "id": "weekly-project-budget",
+  "name": "Project Budget",
+  "version": "0.3.0",
+  "license": "MIT",
+  "description": "Weekly project budgets and launch limits for Codex, Claude Code, and Gemini CLI.",
+  "engines": {
+    "orca": ">=1.4.281"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.mjs",
+  "contributes": {
+    "hooks": [{"event":"agent.launch.before"}],
+    "panels": [
+      {
+        "id": "weekly-project-budget",
+        "title": "프로젝트 예산",
+        "icon": "bar-chart-3",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "budget",
+        "text": "주간 예산",
+        "icon": "bar-chart-3"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "terminal:send"
+    }
+  ]
+}
