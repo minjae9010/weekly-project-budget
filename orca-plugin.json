@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "weekly-project-budget",
   "name": "Project Budget",
-  "version": "0.3.0",
+  "version": "0.6.0",
   "license": "MIT",
   "description": "Weekly project budgets and launch limits for Codex, Claude Code, and Gemini CLI.",
   "engines": {
@@ -16,7 +16,7 @@
     "panels": [
       {
         "id": "weekly-project-budget",
-        "title": "프로젝트 예산",
+        "title": "Project Budget",
         "icon": "bar-chart-3",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -25,7 +25,7 @@
     "statusBarItems": [
       {
         "id": "budget",
-        "text": "주간 예산",
+        "text": "Weekly budget",
         "icon": "bar-chart-3"
       }
     ]

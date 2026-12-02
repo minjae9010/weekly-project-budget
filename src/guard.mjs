@@ -11,6 +11,11 @@ export async function savePolicy(policy) {
   await writeFile(temp, JSON.stringify({...policy, updated:Date.now()}), {mode:0o600})
   await rename(temp, file)
 }
+export function denialMessage(language) {
+  return language === 'ko'
+    ? '프로젝트 주간 한도에 도달했습니다. Project Budget 패널에서 한도를 변경할 수 있습니다.'
+    : 'This project has reached its weekly limit. You can change the limit in Project Budget.'
+}
 export function reasonFor(policy, cwd, env, now = Date.now(), agent='codex') {
   const reset=agent==='codex'?policy?.reset:policy?.resets?.[agent]
   if (!policy?.enabled || !cwd || !reset || now >= reset || now-policy.updated > 60000) return
@@ -20,7 +25,7 @@ export function reasonFor(policy, cwd, env, now = Date.now(), agent='codex') {
   const match = policy.spaces.map(s=>({...s, path:norm(s.path)}))
     .sort((a,b)=>b.path.length-a.path.length)
     .find(s=>here===s.path || here.startsWith(s.path.endsWith(path.sep)?s.path:s.path+path.sep))
-  if(agent==='codex'?match?.blocked:match?.agents?.[agent]) return '프로젝트 주간 예산 한도에 도달했습니다. Orca의 프로젝트 예산 패널에서 한도 또는 전체 적용을 변경할 수 있습니다.'
+  if(agent==='codex'?match?.blocked:match?.agents?.[agent]) return denialMessage(policy.language)
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   try {
