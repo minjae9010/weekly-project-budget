@@ -17,7 +17,10 @@ test('Antigravity splits observed deltas by model pool and starts fresh after re
   const stable=assignAntigravityUsage(baseline,reading(50,125),events,spaces)
   const split=assignAntigravityUsage(stable,reading(58,150),events,spaces)
   assert.deepEqual(split.gemini.projects,{p:4})
-  assert.deepEqual(assignAntigravityUsage(split,reading(0,5100,10000),events,spaces).gemini.projects,{})
+  const corrected=assignAntigravityUsage(split,reading(57,160),events,spaces)
+  assert.deepEqual(corrected.gemini.projects,{p:4})
+  assert.equal(corrected.gemini.percent,57)
+  assert.deepEqual(assignAntigravityUsage(corrected,reading(0,5100,10000),events,spaces).gemini.projects,{})
 })
 
 test('Antigravity denies before model invocation and before tools with its event-specific outputs', () => {

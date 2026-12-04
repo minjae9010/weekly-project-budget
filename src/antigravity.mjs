@@ -33,7 +33,9 @@ export function assignAntigravityUsage(previous, usage, invocations, spaces) {
     const prior = previous[pool]
     if (prior?.at >= at) continue
     const sameWindow = prior && Math.abs(prior.reset - window.reset) <= 2000
-    const projects = sameWindow && window.percent >= prior.percent ? {...prior.projects} : {}
+    // Orca can adjust a reported percentage down while the same window is active.
+    // The project's accumulated usage expires when the provider window changes.
+    const projects = sameWindow ? {...prior.projects} : {}
     const delta = sameWindow ? window.percent - prior.percent : 0
     if (delta > 0) {
       const eligible = invocations.filter(event => event.at > (prior.since ?? prior.at) && event.at <= at &&

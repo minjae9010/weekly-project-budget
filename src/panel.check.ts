@@ -8,7 +8,7 @@ function scenario(used:number, selectedAgent:Agent='codex') {
     'budget.focus':()=>({id:'alpha'}),
     'budget.get':():Budget=>({enabledAgents:{codex:true,claude:true,antigravity:true},ready:true,error:'',reset,account:41,
       budgets:{claude:100000},projects:[{...project,used,blocked:used>=20,agents:{claude:usage},
-        antigravity:{used:24,limit:20,blocked:true}}],
+        antigravity:{used:24,limit:20,blocked:true,reset}}],
       accountUsage:{
         claude:{state:'pending', windows:[]},
         antigravity:{state:'ok',windows:[{percent:65,minutes:10080,reset,group:'Gemini Models'}]},

@@ -18,11 +18,13 @@ Claude Code and Antigravity also show the account usage that Orca already has, i
 
 ## Enforce limits
 
-The overview shows weekly usage, project limit and remaining budget as percentages of the same weekly total. With a 20% project share and 4.7% used, 15.3% remains. For Claude Code the reference is the weekly budget you set, and **All local projects** combines usage from mapped projects. Raw token amounts are only needed in Claude's **Budget settings**.
+Switch between Codex, Claude Code and Antigravity with the agent tabs. Each tab separates the project budget from the overall account usage. With a 20% project share and 4.7% used, 15.3% remains. For Claude Code the reference is the weekly budget you set, and **All local projects** combines usage from mapped projects for display. Project Budget enforces individual project limits, not the account or all-projects total. Raw token amounts are only needed in Claude's **Budget settings**.
 
-Each agent has its own enforcement switch across local projects. Turning it off keeps tracking usage. When upgrading from the single switch, all three agents start with its previous setting. The worker checks local workspace activity about every five seconds. Orca's launch hook checks supported agent terminal launches. For prompts and tool calls within existing CLI sessions and native chats that run the agent's own hooks, install the optional native hooks. An already-running request can finish before the next check. SSH, WSL, cloud sessions, additional account homes and other machines need separate accounting.
+Each agent has its own enforcement switch across local projects. Turning it off keeps tracking usage. When upgrading from the single switch, all three agents start with its previous setting. The worker checks local workspace activity about every five seconds. Orca's hooks can block supported CLI launches and prompts that Orca sends to existing agent terminals, such as orchestration dispatches. Orca can also stop Claude Code tool calls in local terminals when it runs its blocking tool hook. Directly typed input and native chat prompts need the optional agent hooks in runtimes that load them. An already-running request can finish before the next check. SSH, WSL, cloud sessions, additional account homes and other machines need separate accounting.
 
-From a checkout of this release, with Node.js on PATH, run the following command for the agents you use:
+In **Project Budget**, select an agent and open **Chat blocking hooks → Register chat blocking hooks**. The button registers that agent's hooks in the default and existing local Orca-managed profiles. For Codex, choose **Review Codex hooks → Approve shown hooks** to trust only the displayed Project Budget hooks, or use `/hooks` in the matching Codex terminal. Registration alone does not approve anything. Reopen the chat or terminal to load the settings.
+
+You can also register from a checkout with Node.js on PATH:
 
 ```sh
 node setup-hooks.mjs codex claude antigravity
@@ -46,7 +48,7 @@ Orca requests workspace read access for project mapping, private storage for set
 
 ## 한국어
 
-**Project Budget**의 **예산 설정**에서 에이전트별 프로젝트 배분율을 바꿀 수 있습니다. Codex와 Antigravity의 프로젝트 사용률은 추정치입니다. Antigravity는 훅으로 기록한 모델 호출에 계정 사용률 증가분을 배분하고, Claude Code는 직접 설정한 주간 토큰 예산을 사용합니다. **한도 적용** 스위치를 끄면 사용량만 집계합니다. 새 CLI 실행은 Orca 훅으로 막고 기존 세션의 다음 호출을 막으려면 위의 에이전트별 훅을 설치하세요.
+에이전트 탭에서 프로젝트 예산과 계정 전체 사용량을 따로 볼 수 있습니다. **예산 설정**에서 에이전트별 프로젝트 배분율을 바꿀 수 있습니다. Codex와 Antigravity의 프로젝트 사용률은 추정치이며, Claude Code는 직접 설정한 주간 토큰 예산을 사용합니다. **한도 적용**을 끄면 사용량만 집계하며, 계정 전체 또는 프로젝트 합계만으로는 차단하지 않습니다. 직접 입력한 요청을 차단하려면 에이전트를 선택하고 **채팅 차단 훅 등록**을 누르세요. Codex는 **Codex 훅 검토 → 표시된 훅 승인**을 선택하거나 같은 계정의 Codex 터미널에서 `/hooks`로 승인할 수 있습니다. 변경을 적용하려면 채팅이나 터미널을 다시 여세요.
 
 ## Check a checkout
 

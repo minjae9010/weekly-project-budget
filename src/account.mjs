@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {createInterface} from 'node:readline'
 
-async function executable() {
+export async function codexExecutable() {
   if(process.platform === 'win32'){
     const roaming=process.env.APPDATA || path.join(os.homedir(),'AppData','Roaming')
     const root=path.join(process.env.ORCA_USER_DATA_PATH || path.join(roaming,'orca'),'agent-runtimes','codex')
@@ -19,7 +19,7 @@ async function executable() {
 }
 
 export async function readWeeklyLimit(){
-  const bin=await executable()
+  const bin=await codexExecutable()
   return new Promise((resolve,reject)=>{
     const child=spawn(bin,['app-server','--listen','stdio://'],{stdio:['pipe','pipe','ignore'],windowsHide:true,cwd:os.homedir()})
     const lines=createInterface({input:child.stdout})

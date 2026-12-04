@@ -3,6 +3,28 @@ import path from 'node:path'
 import {start,deactivate} from './worker.mjs'
 import {reasonFor} from './guard.mjs'
 
+test('hook approval requires a current one-time review',async()=>{
+ const host=mockHost({results:{'workspace.list':{workspaces:[],truncated:false}}})
+ const privateReview={target:'guard.mjs',command:'node guard.mjs',failed:0,profiles:[{
+   file:'hooks.json',hooks:[{event:'PreToolUse',key:'internal key',hash:'current hash',matcher:null}]
+ }]}
+ let writes=0
+ const approve={review:async()=>privateReview,approve:async reviewed=>{
+   assert.equal(reviewed,privateReview)
+   writes++
+   return {approved:1,failed:0}
+ }}
+ const worker=await mountWorker({default:o=>start(o,async()=>[],undefined,null,null,null,undefined,async()=>[],approve),deactivate},{host})
+ await assert.rejects(()=>worker.request('budget.approveCodexHooks',{token:'invented'}))
+ const review=await worker.request('budget.reviewCodexHooks')
+ assert.deepEqual(review.profiles,[{file:'hooks.json',hooks:[{event:'PreToolUse',matcher:null}]}])
+ assert.equal(writes,0)
+ await worker.request('budget.approveCodexHooks',{token:review.token})
+ await assert.rejects(()=>worker.request('budget.approveCodexHooks',{token:review.token}))
+ assert.equal(writes,1)
+ await worker.deactivate()
+})
+
 test('lowering the cap stops only the managed terminal and blocks relaunch',async()=>{
  const cwd=path.resolve('fixture'), now=Date.now(), reset=now+86400000
  const events=[41,54].map((percent,i)=>({cwd,weight:10,reset,percent,at:now-5+i}))
@@ -21,6 +43,38 @@ test('lowering the cap stops only the managed terminal and blocks relaunch',asyn
  assert.equal(JSON.stringify(allowed).includes('한도'),false)
  const on=await worker.request('budget.toggle',{agent:'codex',value:true})
  assert.equal(on.projects[0].blocked,true)
+ await worker.deactivate()
+})
+
+test('Orca blocks Codex and Claude prompts by terminal and Claude tool calls by workspace', async()=>{
+ const root=path.resolve('fixture'), now=Date.now(), reset=now+86400000
+ const spaces=['over','under'].map(id=>({id,kind:'worktree',branch:'main',name:id,projectId:id,
+   hostId:'local',path:path.join(root,id)}))
+ const events=[40,64].map((percent,i)=>({cwd:spaces[0].path,weight:10,reset,percent,at:now-5+i}))
+ const host=mockHost({storage:{language:'en',tokenBudgets:{claude:1000}},results:{
+   'workspace.list':{truncated:false,workspaces:spaces},
+   'terminal.list':({workspaceId})=>({terminals:[{id:workspaceId+'-terminal'}],truncated:false}),
+   'workspace.readContext':{workspaceId:'under',displayName:'Under',branch:'main',terminals:[{id:'under-terminal'}]},
+ }})
+ const worker=await mountWorker({default:o=>start(o,async()=>events,async()=>{},null,
+   async()=>({used:{over:210},reset})),deactivate},{host})
+ await worker.request('budget.get')
+ const prompt=(agent,terminalId)=>worker.hooks.fire('agent.prompt.before',
+   {agent,terminalId,prompt:'fixture',inputKind:'orchestration'})
+ for(const agent of ['codex','claude']){
+   assert.match(JSON.stringify(await prompt(agent,'over-terminal')), /weekly limit/)
+   assert.ok(!JSON.stringify(await prompt(agent,'under-terminal')).includes('weekly limit'))
+ }
+ assert.ok(!JSON.stringify(await prompt(null,'over-terminal')).includes('weekly limit'))
+ const tool=(agent,workspaceId,terminalId)=>worker.hooks.fire('agent.tool.before',
+   {agent,workspaceId,terminalId,tool:'fixture',input:{}})
+ assert.match(JSON.stringify(await tool('claude','over')), /weekly limit/)
+ assert.match(JSON.stringify(await tool('claude',null,'over-terminal')), /weekly limit/)
+ assert.ok(!JSON.stringify(await tool('claude','under')).includes('weekly limit'))
+ assert.ok(!JSON.stringify(await tool('codex','over')).includes('weekly limit'))
+ await worker.request('budget.toggle',{agent:'codex',value:false})
+ assert.ok(!JSON.stringify(await prompt('codex','over-terminal')).includes('weekly limit'))
+ assert.match(JSON.stringify(await prompt('claude','over-terminal')), /weekly limit/)
  await worker.deactivate()
 })
 

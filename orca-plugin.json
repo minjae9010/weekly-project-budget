@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "weekly-project-budget",
   "name": "Project Budget",
-  "version": "0.8.0",
+  "version": "0.8.4",
   "license": "MIT",
   "description": "Weekly project budgets and launch limits for Codex, Claude Code, and Antigravity.",
   "engines": {
@@ -12,7 +12,11 @@
   "pluginApi": 1,
   "main": "src/worker.mjs",
   "contributes": {
-    "hooks": [{"event":"agent.launch.before"}],
+    "hooks": [
+      {"event":"agent.launch.before"},
+      {"event":"agent.prompt.before"},
+      {"event":"agent.tool.before"}
+    ],
     "panels": [
       {
         "id": "weekly-project-budget",

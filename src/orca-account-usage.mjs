@@ -39,7 +39,7 @@ export function accountUsageFrom(rateLimits, now = Date.now()) {
   }))
 }
 
-function profilePath() {
+export function profilePath() {
   if (process.env.ORCA_USER_DATA_PATH) return process.env.ORCA_USER_DATA_PATH
   if (process.platform === 'win32') return path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'orca')
   if (process.platform === 'darwin') return path.join(os.homedir(), 'Library', 'Application Support', 'orca')

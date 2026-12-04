@@ -6,6 +6,9 @@ import { savePolicy, denialMessage } from './guard.mjs'
 import { tokenAgents, tokenScanner } from './token-budgets.mjs'
 import { readOrcaAccountUsage } from './orca-account-usage.mjs'
 import { assignAntigravityUsage, readInvocations } from './antigravity.mjs'
+import { installAgentHooks } from './setup.mjs'
+import { codexHookApproval } from './codex-hooks.mjs'
+import { randomUUID } from 'node:crypto'
 
 let timer
 const supportedAgents = ['codex', ...tokenAgents, 'antigravity']
@@ -14,7 +17,8 @@ export default function activate(orca) {
     savePolicy, readWeeklyLimit, tokenScanner(), readOrcaAccountUsage)
 }
 export function start(orca, scan, writePolicy = async()=>{}, readAccount = null, scanTokens = null, readOrcaUsage = null,
-  scanInvocations = readInvocations) {
+  scanInvocations = readInvocations, installHooks = installAgentHooks, hookApproval = codexHookApproval()) {
+  let hookReview = null
   let language = Intl.DateTimeFormat().resolvedOptions().locale.startsWith('ko') ? 'ko' : 'en'
   async function updateStatusLabel() {
     if (orca.host.has('statusBar.update')) {
@@ -47,8 +51,9 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
     const agents=Object.fromEntries(tokenAgents.map(a=>[a,{tokens:tokens[a]?.used[id]||0,reset:tokens[a]?.reset||0,limit:cap(id,a),blocked:blocked(id,a),error:tokens[a]?.error||''}]))
     const windows=activeAntigravity()
     const measured=windows.some(w => Object.keys(w.projects).length > 0)
+    const busiest=windows.filter(w=>Object.hasOwn(w.projects,id)).sort((a,b)=>b.projects[id]-a.projects[id]||b.reset-a.reset)[0]
     const antigravity={used:measured ? Math.max(...windows.map(w => w.projects[id] || 0)) : null,
-      limit:cap(id,'antigravity'),blocked:blocked(id,'antigravity')}
+      limit:cap(id,'antigravity'),blocked:blocked(id,'antigravity'),reset:antigravityBlockReset(id)||busiest?.reset||0}
     return {id,name:group[0].project || group[0].name,limit:cap(id),used:sample.used[id] || 0,blocked:blocked(id),agents,antigravity}
   })})
   const publish = () => orca.panels.post('budget.changed',snapshot())
@@ -146,22 +151,80 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
     await refresh()
     await updateStatusLabel()
   })
-  orca.hooks.on('agent.launch.before',(event,next)=>{
-    const id=event.workspaceId || ''
-    let project=spaces.find(w=>w.id===id)?.projectId
+  function projectForWorkspace(workspaceId) {
+    const id=workspaceId || ''
+    const listed=spaces.find(w=>w.id===id)?.projectId
+    if(listed)return listed
     // Some worktree launchers pass Orca's repoId::path form instead of its listing identity.
     const separator=id.indexOf('::')
-    if(!project && separator>0){
+    if(separator>0){
       const repo=id.slice(0,separator), folder=id.slice(separator+2)
-      project=spaces.find(w=>(w.projectId===repo || w.projectId==='repo:'+repo) && path.relative(w.path,folder)==='')?.projectId
+      return spaces.find(w=>(w.projectId===repo || w.projectId==='repo:'+repo) && path.relative(w.path,folder)==='')?.projectId
     }
+  }
+
+  async function blockedTerminal(terminalId, agent) {
+    if (!terminalId || !supportedAgents.includes(agent) || !enabledAgents[agent]) return false
+    const candidates=spaces.filter(w=>blocked(w.projectId,agent))
+    if (!candidates.length) return false
+    // The prompt hook only supplies a terminal ID. Resolve it against over-budget
+    // workspaces instead of assuming the focused workspace owns the terminal.
+    const signal=AbortSignal.timeout(1000)
+    try {
+      const project=await Promise.any(candidates.map(async workspace=>{
+        const {terminals}=await orca.host.call('terminal.list',{workspaceId:workspace.id},{signal})
+        if (terminals.some(terminal=>terminal.id===terminalId)) return workspace.projectId
+        throw Error('Terminal is outside this workspace')
+      }))
+      return blocked(project,agent)
+    } catch {
+      return false
+    }
+  }
+
+  orca.hooks.on('agent.launch.before',(event,next)=>{
+    const project=projectForWorkspace(event.workspaceId)
     if(project && blocked(project,event.agent)) return {deny:denialMessage(language)}
+    return next(event)
+  })
+  orca.hooks.on('agent.prompt.before',async(event,next)=>{
+    if(await blockedTerminal(event.terminalId,event.agent)) return {deny:denialMessage(language)}
+    return next(event)
+  })
+  orca.hooks.on('agent.tool.before',async(event,next)=>{
+    // Orca runs this as a blocking hook only for Claude Code.
+    if(event.agent!=='claude') return next(event)
+    const project=projectForWorkspace(event.workspaceId)
+    if(project ? blocked(project,'claude') : await blockedTerminal(event.terminalId,'claude')) {
+      return {deny:denialMessage(language)}
+    }
     return next(event)
   })
   let polling = false
   timer = setInterval(()=>{ if(!polling) { polling=true; serial(refresh).finally(()=>{polling=false}).catch(()=>{}) } },5000)
   timer.unref?.()
   orca.panels.handle('budget.get',()=>serial(snapshot))
+  orca.panels.handle('budget.installHooks',({agent})=>serial(async()=>{
+    if(!supportedAgents.includes(agent)) throw Error('unsupported')
+    if(agent==='codex') hookReview=null
+    const results=await installHooks(agent,{includeManaged:true})
+    const registered=results.filter(result=>!result.error).length
+    return {registered, failed:results.length-registered}
+  }))
+  orca.panels.handle('budget.reviewCodexHooks',async()=>{
+    hookReview=null
+    const reviewed=await hookApproval.review()
+    const token=reviewed.profiles.length ? randomUUID() : null
+    if(token) hookReview={reviewed,token,expires:Date.now()+10*60*1000}
+    return {token,command:reviewed.command,target:reviewed.target,failed:reviewed.failed,
+      profiles:reviewed.profiles.map(({file,hooks})=>({file,hooks:hooks.map(({event,matcher})=>({event,matcher}))}))}
+  })
+  orca.panels.handle('budget.approveCodexHooks',async({token})=>{
+    if(!hookReview || hookReview.token!==token || hookReview.expires<Date.now()) throw Error('reviewAgain')
+    const {reviewed}=hookReview
+    hookReview=null
+    return hookApproval.approve(reviewed)
+  })
   orca.panels.handle('budget.focus',(input)=>serial(async()=>{
     if ((input?.language === 'ko' || input?.language === 'en') && input.language !== language) {
       await orca.storage.set('language', input.language)
