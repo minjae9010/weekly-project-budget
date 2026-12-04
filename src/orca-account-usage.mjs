@@ -32,7 +32,7 @@ export function accountUsageFrom(rateLimits, now = Date.now()) {
     }
     for (const period of [account.session, account.weekly]) {
       const window = parseWindow(period)
-      if (window && !windows.some(w => w.minutes === window.minutes)) windows.push(window)
+      if (window && !windows.some(w => w.minutes === window.minutes && (provider!=='claude' || !w.group))) windows.push(window)
     }
     return [provider, {state: windows.length ? 'ok' : 'pending', windows,
       ...(Number.isFinite(account.updatedAt) ? {observedAt:account.updatedAt} : {})}]

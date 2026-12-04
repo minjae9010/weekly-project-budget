@@ -3,6 +3,8 @@ import path from 'node:path'
 import {start,deactivate} from './worker.mjs'
 import {reasonFor} from './guard.mjs'
 
+const accountWeek=(reset,percent)=>async()=>({claude:{state:'ok',windows:[{minutes:10080,reset,percent}]}})
+
 test('hook approval requires a current one-time review',async()=>{
  const host=mockHost({results:{'workspace.list':{workspaces:[],truncated:false}}})
  const privateReview={target:'guard.mjs',command:'node guard.mjs',failed:0,profiles:[{
@@ -57,7 +59,7 @@ test('Orca blocks Codex and Claude prompts by terminal and Claude tool calls by 
    'workspace.readContext':{workspaceId:'under',displayName:'Under',branch:'main',terminals:[{id:'under-terminal'}]},
  }})
  const worker=await mountWorker({default:o=>start(o,async()=>events,async()=>{},null,
-   async()=>({used:{over:210},reset})),deactivate},{host})
+   async()=>({used:{over:210},total:300,reset}),accountWeek(reset,30)),deactivate},{host})
  await worker.request('budget.get')
  const prompt=(agent,terminalId)=>worker.hooks.fire('agent.prompt.before',
    {agent,terminalId,prompt:'fixture',inputKind:'orchestration'})
@@ -86,7 +88,7 @@ test('legacy global pause migrates to independent settings that survive restart 
  }})
  let policy
  const module={default:o=>start(o,async()=>[],async value=>{policy={...value,updated:Date.now()}},null,
-   async()=>({used:{p:250},reset})),deactivate}
+   async()=>({used:{p:250},total:500,reset}),accountWeek(reset,50)),deactivate}
  let worker=await mountWorker(module,{host})
  const initial=await worker.request('budget.get')
  assert.equal(initial.ready,true,initial.error)
@@ -104,7 +106,7 @@ test('legacy global pause migrates to independent settings that survive restart 
  worker=await mountWorker(module,{host})
  const restored=await worker.request('budget.get')
  assert.deepEqual(restored.enabledAgents,{codex:false,claude:false,antigravity:true})
- assert.equal(restored.projects[0].agents.claude.tokens,250)
+ assert.equal(restored.projects[0].agents.claude.used,25)
  assert.equal(restored.projects[0].agents.claude.blocked,false)
  assert.equal(restored.projects[0].antigravity.blocked,true)
  await worker.deactivate()
@@ -113,8 +115,9 @@ test('legacy global pause migrates to independent settings that survive restart 
 test('each AI uses its own project allocation and weekly denominator',async()=>{
  const cwd=path.resolve('fixture')
  const host=mockHost({storage:{language:'ko'},results:{'workspace.readContext':{workspaceId:'w',displayName:'main',branch:'main',terminals:[]},'workspace.list':{truncated:false,workspaces:[{id:'w',kind:'worktree',branch:'main',name:'main',projectId:'p',project:'Project',hostId:'local',path:cwd}]}}})
- const worker=await mountWorker({default:o=>start(o,async()=>[],async()=>{},null,async()=>({used:{p:200},reset:Date.now()+100000})),deactivate},{host})
- const data=await worker.request('budget.total',{agent:'claude',total:1000})
+ const reset=Date.now()+100000
+ const worker=await mountWorker({default:o=>start(o,async()=>[],async()=>{},null,async()=>({used:{p:200},total:400,reset}),accountWeek(reset,40)),deactivate},{host})
+ const data=await worker.request('budget.get')
  assert.equal(data.projects[0].agents.claude.blocked,true)
  assert.equal(data.projects[0].antigravity.blocked,false)
  const launch=agent=>worker.hooks.fire('agent.launch.before',{workspaceId:'w',workspaceKind:'worktree',agent,command:agent,env:{}})

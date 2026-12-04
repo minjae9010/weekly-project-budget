@@ -6,15 +6,7 @@ import {createInterface} from 'node:readline'
 
 export const tokenAgents=['claude']
 
-// Use local Monday midnight on both sides of a daylight-saving transition.
-export function weekBounds(now){
-  const start=new Date(now)
-  start.setDate(start.getDate()-(start.getDay()+6)%7)
-  start.setHours(0,0,0,0)
-  const end=new Date(start)
-  end.setDate(end.getDate()+7)
-  return {start:+start,reset:+end}
-}
+const week = 7 * 86400000
 
 async function collect(dir,found,test){
   let entries
@@ -52,8 +44,9 @@ export function tokenScanner(roots={
   claude:path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(),'.claude'),'projects')
 }){
   const cache=new Map()
-  return async function scan(agent,spaces,now=Date.now()){
-    const {start,reset}=weekBounds(now)
+  return async function scan(agent,spaces,window,observedAt=Date.now()){
+    if(!window?.reset) return {used:{},reset:0,total:0}
+    const reset=window.reset, start=reset-week
     const paths=[]
     const root=roots[agent]
     await collect(root,paths,(_,name)=>name.endsWith('.jsonl'))
@@ -75,16 +68,19 @@ export function tokenScanner(roots={
         rec.size=info.size;rec.mtime=info.mtimeMs
       }
       for(const [id,m] of rec.messages){
-        if(m.at<start || m.at>now)continue
-        if(!m.cwd)continue
-        const dir=norm(m.cwd)
-        const project=directories.find(s=>s.dir===dir || dir.startsWith(s.dir.endsWith(path.sep)?s.dir:s.dir+path.sep))?.projectId
-        if(project && (!messages.has(id)||messages.get(id).tokens<m.tokens))messages.set(id,{project,tokens:m.tokens})
+        if(m.at<start || m.at>=reset || m.at>observedAt)continue
+        const dir=m.cwd ? norm(m.cwd) : null
+        const project=dir && directories.find(s=>s.dir===dir || dir.startsWith(s.dir.endsWith(path.sep)?s.dir:s.dir+path.sep))?.projectId
+        if(!messages.has(id)||messages.get(id).tokens<m.tokens)messages.set(id,{project,tokens:m.tokens})
       }
     }
     for(const key of cache.keys())if(!active.has(key))cache.delete(key)
     const used={}
-    for(const m of messages.values())used[m.project]=(used[m.project]||0)+m.tokens
-    return {used,reset}
+    let total=0
+    for(const m of messages.values()){
+      total+=m.tokens
+      if(m.project) used[m.project]=(used[m.project]||0)+m.tokens
+    }
+    return {used,reset,total}
   }
 }

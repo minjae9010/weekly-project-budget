@@ -9,7 +9,7 @@ import { copyFor, errorText, languageOf } from './strings'
 const data = atom<Budget | null>(null)
 const focused = atom(''), override = atom('')
 const provider = atom<Agent>('selectedAgent', 'codex', {persist: 'plugin'})
-const shareDraft = atom<string | null>(null), totalDraft = atom<string | null>(null)
+const shareDraft = atom<string | null>(null)
 const expanded = atom(false), busy = atom(false)
 type HookRegistration = {registered:number;failed:number}
 const hookResult = atom<Partial<Record<Agent,HookRegistration>>>({})
@@ -22,7 +22,7 @@ const hookStatus = atom<Partial<Record<Agent, HookView>>>({})
 const hookStates: readonly HookStatus['state'][] = ['missing', 'approval', 'ready', 'unknown']
 const hookRequests: Record<Agent, number> = {codex: 0, claude: 0, antigravity: 0}
 let panelSignal: AbortSignal | undefined
-type Notice = { success: 'saved' | 'totalSaved' | 'on' | 'off' } | { error: string }
+type Notice = { success: 'saved' | 'on' | 'off' } | { error: string }
 const notice = atom<Notice | null>(null)
 const providers = [
   {value: 'codex', label: 'Codex'}, {value: 'claude', label: 'Claude Code'},
@@ -39,7 +39,6 @@ function selectedProject() {
 }
 function clearEdits() {
   set(shareDraft, null)
-  set(totalDraft, null)
   set(expanded, false)
   set(notice, null)
 }
@@ -82,7 +81,6 @@ async function act(run: () => Promise<Budget>, success: Extract<Notice, {success
     set(data, await run())
     if (sameView()) {
       if (success === 'saved') set(shareDraft, null)
-      if (success === 'totalSaved') set(totalDraft, null)
       set(notice, {success})
     }
   } catch (e) {
@@ -217,27 +215,27 @@ export default function Panel() {
   const accountUsage = accountUsageFor(agent, d)
   const projectQuota = antigravity ? p?.antigravity : undefined
   const usage = claude ? p?.agents?.claude : undefined
-  const total = claude ? d?.budgets?.claude ?? 0 : 0
   const cap = codex ? p?.limit ?? 20 : projectQuota?.limit ?? usage?.limit ?? 20
-  const used = codex ? p?.used ?? 0 : antigravity ? projectQuota?.used ?? 0 : usage?.tokens ?? 0
+  const used = codex ? p?.used : antigravity ? projectQuota?.used : usage?.used
   const reset = codex ? d?.reset : claude ? usage?.reset : projectQuota?.reset
-  const measured = !!d?.ready && (codex ? d.account != null : antigravity ? projectQuota?.used != null : !!usage?.reset)
-  const hasLimit = !claude || total > 0
+  const measured = !!d?.ready && used != null && (!codex || d.account != null)
   const enabled = d?.enabledAgents[agent] ?? false
   const agentName = providers.find(item => item.value === agent)!.label
-  const weeklyShare = measured && hasLimit ? (claude ? used / total * 100 : used) : null
+  const weeklyShare = measured ? used : null
   const over = weeklyShare !== null && weeklyShare >= cap
+  const awaitingAllocation = antigravity && !!d?.ready && !measured &&
+    accountUsage?.state === 'ok' && accountUsage.windows.some(w => w.minutes === 10080 && (w.reset ?? 0) > Date.now())
   const allProjectsShare = claude && weeklyShare !== null && d
-    ? d.projects.reduce((sum, project) => sum + (project.agents?.claude?.tokens ?? 0), 0) / total * 100
+    ? d.projects.reduce((sum, project) => sum + (project.agents?.claude?.used ?? 0), 0)
     : null
-  const [status, tone]: [string, Tone] = !hasLimit ? [t.noTotal, 'neutral']
-    : !measured ? [t.pending, 'neutral']
+  const [status, tone]: [string, Tone] = !measured ? [awaitingAllocation ? t.noAllocation : t.pending, 'neutral']
     : over ? (enabled ? [t.reached, 'danger'] : [t.overTracking, 'warning'])
     : !enabled ? [t.paused, 'neutral'] : [t.within, 'success']
-  const basis = codex ? t.estimated : antigravity ? t.antigravityEstimate : t.configuredShare
-  const share = read(shareDraft), budget = read(totalDraft)
-  const validShare = share !== null && /^\d+$/.test(share) && +share >= 1 && +share <= 100
-  const validBudget = budget !== null && /^\d+$/.test(budget) && Number.isSafeInteger(+budget)
+  const basis = codex ? t.estimated : antigravity ? t.antigravityEstimate : t.claudeEstimate
+  const share = read(shareDraft)
+  const match = share?.trim().match(/^(\d{1,3})\s*[%％]?$/)
+  const sharePercent = match ? Number(match[1]) : NaN
+  const validShare = sharePercent >= 1 && sharePercent <= 100
   const working = read(busy), feedback = read(notice)
   const registration = read(hookResult)[agent]
   const review = read(codexReview), approval = read(codexApproval)
@@ -256,9 +254,8 @@ export default function Panel() {
     {weeklyShare !== null
       ? <Progress label={t.progress} labelHidden value={Math.min(100, 100 * weeklyShare / cap)}/>
       : null}
-    <Text size="xs" muted>{!hasLimit ? t.setupTotal : !measured ? t.noQuota : basis}</Text>
-    {!hasLimit ? <Button size="sm" variant="outline" icon="settings" onPress={() => set(expanded, true)}>
-      {t.openSettings}</Button> : null}
+    <Text size="xs" muted>{measured ? basis
+      : antigravity ? (awaitingAllocation ? t.antigravityPending : t.noQuota) : codex ? t.noQuota : t.claudePending}</Text>
     <KeyValue items={[
       {label: t.allocated, value: percent(cap)},
       {label: t.remaining, value: weeklyShare === null ? '—' : percent(Math.max(0, cap - weeklyShare)),
@@ -328,21 +325,15 @@ export default function Panel() {
     {!p && d ? <Switch label={t.enforce.replace('{agent}', agentName)} checked={enabled} disabled={working}
       onChange={value => act(() => plugin.request('budget.toggle', {agent, value}), value ? 'on' : 'off')}/> : null}
     <AccountCard usage={accountUsage} locale={locale} percent={percent}/>
-    {d && (p || claude) ? <Collapsible title={t.settings} open={read(expanded)}
+    {d && p ? <Collapsible title={t.settings} open={read(expanded)}
       onChange={value => set(expanded, value)}>
       <Stack gap="md">
         {p ? <Stack gap="xs"><Input label={t.limit} value={share ?? String(cap)} disabled={working}
           invalid={share !== null && !validShare} onChange={v => { set(shareDraft, v); set(notice, null) }}/>
           {share !== null && !validShare ? <Text size="xs" tone="danger">{t.invalidLimit}</Text> : null}
-          <Button size="sm" variant="outline" disabled={working || !validShare || Number(share) === cap}
-            onPress={() => act(() => plugin.request('budget.limit', {id: p.id, agent, limit: Number(share)}), 'saved')}>{t.save}</Button>
+          <Button size="sm" variant="outline" disabled={working || !validShare || sharePercent === cap}
+            onPress={() => act(() => plugin.request('budget.limit', {id: p.id, agent, limit: sharePercent}), 'saved')}>{t.save}</Button>
           {!enabled ? <Text size="xs" tone="warning">{t.savePaused}</Text> : null}
-        </Stack> : null}
-        {claude ? <Stack gap="xs"><Input label={t.total} value={budget ?? String(total)} disabled={working}
-          invalid={budget !== null && !validBudget} onChange={v => { set(totalDraft, v); set(notice, null) }}/>
-          <Text size="xs" muted>{budget !== null && !validBudget ? t.invalidTotal : t.tokenHint}</Text>
-          <Button size="sm" variant="outline" disabled={working || !validBudget || Number(budget) === total}
-            onPress={() => act(() => plugin.request('budget.total', {agent, total: Number(budget)}), 'totalSaved')}>{t.saveTotal}</Button>
         </Stack> : null}
       </Stack>
     </Collapsible> : null}

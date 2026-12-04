@@ -213,22 +213,16 @@ test('Antigravity settings are saved for the selected project',async()=>{
  await view.unmount()
 })
 
-test('unconfigured agent keeps the compact overview and counts tokens while paused',async()=>{
+test('Claude can set a percentage before the weekly reading',async()=>{
  const budget={enabledAgents:{codex:false,claude:false,antigravity:false},ready:true,error:'',account:null,reset:0,budgets:{},projects:[
-   {id:'p',name:'Alpha',used:0,limit:20,blocked:false,agents:{claude:{tokens:1350,reset:Date.now()+10000,limit:20,blocked:false,error:''}}}]}
+   {id:'p',name:'Alpha',used:0,limit:20,blocked:false,agents:{claude:{used:null,reset:Date.now()+10000,limit:20,blocked:false,error:''}}}]}
  const view=await mount(panel,{locale:'fr-FR',host:mockHost({requests:{
    'budget.focus':()=>({id:'p'}),'budget.get':()=>budget}})})
  assert.ok(!view.find({label:'Share of project limit used'}))
  await view.select({label:'AI agent'},'claude')
- assert.ok(view.find({text:'No budget set'}))
- assert.equal(view.find({type:'Heading'})?.text,'—')
- await view.press({text:'Set weekly budget'})
- assert.equal(view.find({label:'Budget settings'})?.props.open,true)
+ assert.ok(view.find({text:'Awaiting data'}))
  await view.toggle({label:'Budget settings'})
- assert.ok(!view.find({label:'Share of project limit used'}))
- assert.equal(view.find({label:'Budget settings'})?.props.open,false)
- await view.toggle({label:'Budget settings'})
- assert.ok(view.find({label:'Weekly tokens across all projects'}))
+ assert.ok(!view.find({label:'Weekly tokens across all projects'}))
  await view.type({label:'Project share (%)'},'101',{replace:true})
  assert.ok(view.find({text:'Enter a whole number from 1 to 100.'}))
  assert.equal(view.find({text:'Save share'})?.props.disabled,true)
@@ -237,11 +231,11 @@ test('unconfigured agent keeps the compact overview and counts tokens while paus
 
 test('Claude uses one weekly percentage base for project, remaining and combined usage',async()=>{
  const reset = Date.now()+86400000
- const usage = (tokens:number) => ({tokens,reset,limit:20,blocked:tokens>=200,error:''})
+ const usage = (used:number) => ({used,reset,limit:20,blocked:used>=20,error:''})
  const project = (id:string,claude:number) => ({id,name:id,used:0,limit:20,blocked:false,
    agents:{claude:usage(claude)}})
  const budget = {enabledAgents:{codex:true,claude:true,antigravity:true},ready:true,error:'',account:90,reset,
-   budgets:{claude:1000},projects:[project('a',47),project('b',53)]}
+   projects:[project('a',4.7),project('b',5.3)]}
  const view = await mount(panel,{locale:'en-US',host:mockHost({requests:{
    'budget.get':()=>budget,'budget.focus':()=>({id:'a'})}})})
  await view.select({label:'AI agent'},'claude')
@@ -251,6 +245,33 @@ test('Claude uses one weekly percentage base for project, remaining and combined
    {label:'Project limit',value:'20%'},{label:'Remaining',value:'15.3%'},{label:'All local projects',value:'10%'},
  ])
  assert.equal(view.find({label:'Share of project limit used'})?.props.value,23.5)
+ await view.unmount()
+})
+
+test('saving a Claude percentage updates the project limit and Antigravity distinguishes a known account from project usage',async()=>{
+ const reset=Date.now()+86400000
+ const budget:Budget={enabledAgents:{codex:false,claude:true,antigravity:true},ready:true,error:'',reset,account:null,
+   projects:[{id:'p',name:'Alpha',limit:20,used:0,blocked:false,agents:{claude:{used:2,reset,limit:20,blocked:false,error:''}},
+     antigravity:{used:null,limit:20,blocked:false}}],accountUsage:{antigravity:{state:'ok',windows:[{minutes:10080,percent:64,reset,group:'Gemini'}]}}}
+ const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{
+   'budget.focus':()=>({id:'p'}),'budget.get':()=>budget,
+   'budget.limit':({agent,limit,id})=>{
+     assert.equal(agent,'claude');assert.equal(id,'p')
+     budget.projects[0].agents!.claude!.limit=limit
+     return budget
+   }
+ }})})
+ await view.select({label:'AI agent'},'claude')
+ await view.toggle({label:'Budget settings'})
+ await view.type({label:'Project share (%)'},'101%',{replace:true})
+ assert.equal(view.find({text:'Save share'})?.props.disabled,true)
+ await view.type({label:'Project share (%)'},'35%',{replace:true})
+ await view.press({text:'Save share'})
+ assert.equal(budget.projects[0].agents!.claude!.limit,35)
+ assert.ok(view.find({text:'2%'}))
+ await view.select({label:'AI agent'},'antigravity')
+ assert.ok(view.find({text:'No project allocation yet'}))
+ assert.ok(view.find({text:'64%'}))
  await view.unmount()
 })
 
@@ -275,9 +296,9 @@ test('Antigravity shows Orca quota without a project and Claude shows pending', 
 test('every agent shows the same sections in the same order',async()=>{
  const reset=Date.now()+86400000
  const budget:Budget={enabledAgents:{codex:false,claude:true,antigravity:true},ready:true,error:'',reset,account:40,
-   budgets:{claude:1000},accountUsage:{claude:{state:'ok',windows:[{percent:10,minutes:10080,reset,group:null}]},
+   accountUsage:{claude:{state:'ok',windows:[{percent:10,minutes:10080,reset,group:null}]},
      antigravity:{state:'ok',windows:[{percent:65,minutes:10080,reset,group:'Gemini'},{percent:5,minutes:10080,reset:reset+1,group:'Claude'}]}},
-   projects:[{id:'p',name:'P',used:25,limit:20,blocked:false,agents:{claude:{tokens:100,reset,limit:20,blocked:false,error:''}},
+   projects:[{id:'p',name:'P',used:25,limit:20,blocked:false,agents:{claude:{used:10,reset,limit:20,blocked:false,error:''}},
      antigravity:{used:4,limit:20,blocked:false,reset:reset+86400000}}]}
  const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{'budget.get':()=>budget,'budget.focus':()=>({id:'p'})}})})
  assert.equal(view.find({role:'status'})?.text,'Over limit · not blocking')

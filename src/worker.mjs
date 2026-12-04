@@ -25,7 +25,7 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
       await orca.host.call('statusBar.update', {id:'budget', text:language === 'ko' ? '주간 예산' : 'Weekly budget'}).catch(()=>{})
     }
   }
-  let budgets={}, shares={}
+  let shares={}
   const tokens={}
   let account=null, nextRead=0
   let accountUsage = {}, nextOrcaRead = 0
@@ -36,6 +36,13 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
   const serial = job => { const running = queue.then(job); queue = running.catch(()=>{}); return running }
   const cap = (id,agent='codex') => (agent==='codex'?limits[id]:shares[agent]?.[id]) ?? 20
   const activeAntigravity = () => Object.values(antigravityWindows).filter(window => window.reset > Date.now())
+  const claudeWeek = () => accountUsage.claude?.windows?.find(w=>w.minutes===10080 && !w.group && w.reset>Date.now())
+  function claudeShare(id){
+    const window=claudeWeek(), data=tokens.claude
+    if(!window || !data || data.error || data.reset!==window.reset) return null
+    if(window.percent===0) return 0
+    return data.total>0 ? window.percent*((data.used[id]||0)/data.total) : null
+  }
   const antigravityBlockReset = id => enabledAgents.antigravity
     ? Math.max(0,...activeAntigravity().filter(w => (w.projects[id] || 0) >= cap(id,'antigravity')).map(w => w.reset))
     : 0
@@ -43,16 +50,14 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
     if(enabledAgents[agent] !== true)return false
     if(agent==='codex')return sample.reset>Date.now() && (sample.used[id]||0)>=cap(id)
     if(agent==='antigravity')return antigravityBlockReset(id)>0
-    const data=tokens[agent]
-    return !!(data && data.reset>Date.now() && budgets[agent]>0 && (data.used[id]||0)/budgets[agent]*100>=cap(id,agent))
+    return agent==='claude' && (claudeShare(id) ?? 0)>=cap(id,agent)
   }
-  const snapshot = () => ({enabledAgents, ready, error, reset:sample.reset, account:sample.account, accountUsage, budgets,projects:[...new Set(spaces.map(s=>s.projectId))].map(id=>{
+  const snapshot = () => ({enabledAgents, ready, error, reset:sample.reset, account:sample.account, accountUsage,projects:[...new Set(spaces.map(s=>s.projectId))].map(id=>{
     const group = spaces.filter(s=>s.projectId===id)
-    const agents=Object.fromEntries(tokenAgents.map(a=>[a,{tokens:tokens[a]?.used[id]||0,reset:tokens[a]?.reset||0,limit:cap(id,a),blocked:blocked(id,a),error:tokens[a]?.error||''}]))
+    const agents=Object.fromEntries(tokenAgents.map(a=>[a,{used:claudeShare(id),reset:claudeWeek()?.reset||0,limit:cap(id,a),blocked:blocked(id,a),error:tokens[a]?.error||''}]))
     const windows=activeAntigravity()
-    const measured=windows.some(w => Object.keys(w.projects).length > 0)
     const busiest=windows.filter(w=>Object.hasOwn(w.projects,id)).sort((a,b)=>b.projects[id]-a.projects[id]||b.reset-a.reset)[0]
-    const antigravity={used:measured ? Math.max(...windows.map(w => w.projects[id] || 0)) : null,
+    const antigravity={used:busiest?.projects[id] ?? null,
       limit:cap(id,'antigravity'),blocked:blocked(id,'antigravity'),reset:antigravityBlockReset(id)||busiest?.reset||0}
     return {id,name:group[0].project || group[0].name,limit:cap(id),used:sample.used[id] || 0,blocked:blocked(id),agents,antigravity}
   })})
@@ -66,19 +71,15 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
       const unavailable = {state:'unavailable', windows:[]}
       accountUsage = {claude:unavailable, antigravity:unavailable}
     }
-    await serial(async()=>{
-      if (accountUsage.antigravity?.state === 'ok') {
-        try {
-          const windows=assignAntigravityUsage(antigravityWindows,accountUsage.antigravity,await scanInvocations(),spaces)
-          if(windows !== antigravityWindows) {
-            await orca.storage.set('antigravityWindows',windows)
-            antigravityWindows=windows
-            await enforce()
-          }
-        } catch { /* Keep the last confirmed budget on transient failures. */ }
-      }
-      publish()
-    })
+    if (accountUsage.antigravity?.state === 'ok') {
+      try {
+        const windows=assignAntigravityUsage(antigravityWindows,accountUsage.antigravity,await scanInvocations(),spaces)
+        if(windows !== antigravityWindows) {
+          await orca.storage.set('antigravityWindows',windows)
+          antigravityWindows=windows
+        }
+      } catch { /* Keep the last confirmed budget on transient failures. */ }
+    }
   }
   async function enforce() {
     // Installed native hooks read this boolean first, then the selected agent's blocked flag.
@@ -105,13 +106,13 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
     }
   }
   async function refresh() {
-    void updateOrcaUsage().catch(()=>{})
     try {
       const {workspaces,truncated} = await orca.host.call('workspace.list',{})
       if(truncated) throw Error('partial')
       spaces = workspaces.filter(s=>s.projectId && (!s.hostId || s.hostId==='local'))
+      await updateOrcaUsage()
       if(scanTokens) await Promise.all(tokenAgents.map(async a=>{
-        try {tokens[a]=await scanTokens(a,spaces)}
+        try {tokens[a]=await scanTokens(a,spaces,claudeWeek(),accountUsage.claude?.observedAt)}
         catch {tokens[a]={used:{},reset:0,...tokens[a],error:'logs'}}
       }))
       const events=await scan()
@@ -145,7 +146,6 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
     limits = await orca.storage.get('limits') || {}
     managed = await orca.storage.get('managed') || {}
     account = await orca.storage.get('accountWindow')
-    budgets = await orca.storage.get('tokenBudgets') || {}
     shares = await orca.storage.get('tokenShares') || {}
     antigravityWindows = await orca.storage.get('antigravityWindows') || {}
     await refresh()
@@ -259,11 +259,6 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
     await orca.storage.set('enabledAgents',next)
     enabledAgents = next
     await enforce(); publish(); return snapshot()
-  }))
-  orca.panels.handle('budget.total',({agent,total})=>serial(async()=>{
-    if(!tokenAgents.includes(agent)||!Number.isSafeInteger(total)||total<0)throw Error('invalidTotal')
-    const next={...budgets,[agent]:total}; await orca.storage.set('tokenBudgets',next); budgets=next
-    await enforce();publish();return snapshot()
   }))
   orca.panels.handle('budget.limit',({id,limit,agent='codex'})=>serial(async()=>{
     if(!spaces.some(s=>s.projectId===id) || !Number.isInteger(limit) || limit<1 || limit>100) throw Error('invalidLimit')
