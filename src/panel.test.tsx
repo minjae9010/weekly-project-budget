@@ -2,50 +2,171 @@ import {test,assert,mount,mockHost} from 'orca/testing'
 import * as panel from './panel'
 import type { Budget } from './protocol'
 
-test('chat hook registration runs only after pressing the button and targets the selected agent',async()=>{
+type HookState='missing'|'approval'|'ready'|'unknown'
+const emptyBudget=(enabled=false):Budget=>({enabledAgents:{codex:enabled,claude:enabled,antigravity:enabled},
+  ready:true,error:'',reset:0,account:null,projects:[]})
+
+test('ready hooks need no click and hide every registration and approval control',async()=>{
  const calls:string[]=[]
  const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{
-   'budget.focus':()=>({id:null}),
-   'budget.get':()=>({enabledAgents:{codex:false,claude:false,antigravity:true},ready:true,error:'',reset:0,account:null,projects:[]}),
-   'budget.installHooks':({agent})=>{calls.push(agent);return {registered:2,failed:0}},
+   'budget.focus':()=>({id:null}),'budget.get':()=>emptyBudget(true),
+   'budget.hookStatus':({agent})=>{calls.push(agent);return {state:'ready'}},
+   'budget.installHooks':()=>{throw Error('must not register')},
  }})})
- assert.deepEqual(calls,[])
- await view.select({label:'AI agent'},'claude')
- await view.toggle({label:'Chat blocking hooks'})
- await view.press({text:'Register chat blocking hooks'})
- assert.deepEqual(calls,['claude'])
- assert.ok(view.find({text:'Hooks registered in 2 local profile(s).'}))
- await view.select({label:'AI agent'},'codex')
- if(!view.find({text:'Register chat blocking hooks'})) await view.toggle({label:'Chat blocking hooks'})
- await view.press({text:'Register chat blocking hooks'})
- assert.deepEqual(calls,['claude','codex'])
- assert.ok(view.find({text:/in \/hooks in the matching Codex terminal/}))
+ for(const agent of ['codex','claude','antigravity']){
+   await view.select({label:'AI agent'},agent)
+   assert.ok(view.find({text:'Hooks connected'}),agent)
+   assert.ok(view.find({text:'Directly typed prompts are blocked at the limit.'}),agent)
+   assert.ok(!view.find({text:'Register chat blocking hooks'}),agent)
+   assert.ok(!view.find({text:'Review Codex hooks'}),agent)
+   assert.ok(!view.find({label:/not registered|need approval|Could not check/}),agent)
+ }
+ assert.deepEqual(calls,['codex','codex','claude','antigravity'])
  await view.unmount()
 })
 
-test('Codex hook approval only writes after the user reviews and confirms the shown hooks',async()=>{
+test('a missing hook shows a top banner, registers only on press and re-checks afterwards',async()=>{
  const calls:string[]=[]
+ const states:Record<string,HookState>={codex:'ready',claude:'missing',antigravity:'missing'}
+ const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{
+   'budget.focus':()=>({id:null}),'budget.get':()=>emptyBudget(false),
+   'budget.hookStatus':({agent})=>{calls.push('status:'+agent);return {state:states[agent]}},
+   'budget.installHooks':({agent})=>{calls.push('register:'+agent);states[agent]='ready';return {registered:2,failed:0}},
+ }})})
+ await view.select({label:'AI agent'},'claude')
+ assert.ok(view.find({label:'Chat blocking hooks not registered'}))
+ assert.ok(view.find({text:/reopen open chats or terminals/}))
+ assert.deepEqual(calls,['status:codex','status:claude'])
+ await view.press({text:'Register chat blocking hooks'})
+ assert.deepEqual(calls,['status:codex','status:claude','register:claude','status:claude'])
+ assert.ok(!view.find({text:'Register chat blocking hooks'}))
+ assert.ok(!view.find({type:'Callout'}))
+ assert.ok(view.find({text:'Hooks connected'}))
+ await view.select({label:'AI agent'},'antigravity')
+ assert.ok(view.find({label:'Chat blocking hooks not registered'}))
+ await view.unmount()
+})
+
+test('a registration whose check still fails keeps the banner and says so',async()=>{
+ const view=await mount(panel,{locale:'en-US',persisted:{plugin:{selectedAgent:'antigravity'}},host:mockHost({requests:{
+   'budget.focus':()=>({id:null}),'budget.get':()=>emptyBudget(true),
+   'budget.hookStatus':()=>({state:'missing'}),
+   'budget.installHooks':()=>({registered:0,failed:1}),
+ }})})
+ await view.press({text:'Register chat blocking hooks'})
+ assert.ok(view.find({text:/Some local hook settings could not be updated/}))
+ assert.ok(view.find({text:'Register chat blocking hooks'}))
+ await view.unmount()
+})
+
+test('Codex approval only writes after the user reviews and confirms the shown hooks',async()=>{
+ const calls:string[]=[]
+ let state:HookState='missing'
  const file='sample/.codex/hooks.json'
  const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{
-   'budget.focus':()=>({id:null}),
-   'budget.get':()=>({enabledAgents:{codex:true,claude:false,antigravity:true},ready:true,error:'',reset:0,account:null,projects:[]}),
-   'budget.installHooks':()=>{calls.push('register');return {registered:1,failed:0}},
+   'budget.focus':()=>({id:null}),'budget.get':()=>emptyBudget(true),
+   'budget.hookStatus':()=>{calls.push('status');return {state}},
+   'budget.installHooks':()=>{calls.push('register');state='approval';return {registered:1,failed:0}},
    'budget.reviewCodexHooks':()=>{calls.push('review');return {token:'reviewed',target:'sample/guard.mjs',command:'node sample/guard.mjs',
      failed:0,profiles:[{file,hooks:[{event:'UserPromptSubmit',matcher:null},{event:'PreToolUse',matcher:null}]}]}},
-   'budget.approveCodexHooks':({token})=>{calls.push(token);return {approved:1,failed:0}},
+   'budget.approveCodexHooks':({token})=>{calls.push(token);state='ready';return {approved:1,failed:0}},
  }})})
- await view.toggle({label:'Chat blocking hooks'})
  assert.ok(!view.find({text:'Approve shown hooks'}))
  await view.press({text:'Register chat blocking hooks'})
- assert.deepEqual(calls,['register','review'])
+ assert.deepEqual(calls,['status','register','status','review'])
+ assert.ok(view.find({label:'Hooks need approval'}))
  assert.ok(view.find({text:file}))
  assert.ok(view.find({text:'UserPromptSubmit, PreToolUse'}))
  assert.ok(view.find({text:'node sample/guard.mjs'}))
  await view.press({text:'Approve shown hooks'})
- assert.deepEqual(calls,['register','review','reviewed'])
- assert.ok(view.find({text:'Codex hooks approved in 1 local profile(s).'}))
+ assert.deepEqual(calls,['status','register','status','review','reviewed','status'])
+ assert.ok(!view.find({label:'Hooks need approval'}))
+ assert.ok(!view.find({text:'Approve shown hooks'}))
+ assert.ok(view.find({text:'Hooks connected'}))
  await view.unmount()
 })
+
+test('Codex already awaiting approval asks for an explicit review before approving',async()=>{
+ const calls:string[]=[]
+ const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{
+   'budget.focus':()=>({id:null}),'budget.get':()=>emptyBudget(true),
+   'budget.hookStatus':()=>({state:'approval'}),
+   'budget.reviewCodexHooks':()=>{calls.push('review');return {token:'t',target:'g',command:'c',failed:0,
+     profiles:[{file:'f',hooks:[{event:'PreToolUse',matcher:null}]}]}},
+   'budget.approveCodexHooks':()=>{calls.push('approve');return {approved:1,failed:0}},
+ }})})
+ assert.ok(view.find({label:'Hooks need approval'}))
+ assert.ok(!view.find({text:'Approve shown hooks'}))
+ assert.ok(!view.find({text:'Register chat blocking hooks'}))
+ await view.press({text:'Review Codex hooks'})
+ assert.deepEqual(calls,['review'])
+ assert.ok(view.find({text:'Approve shown hooks'}))
+ await view.unmount()
+})
+
+test('approving in /hooks elsewhere leaves nothing to review, so the banner re-checks and goes away',async()=>{
+ const calls:string[]=[]
+ let state:HookState='approval'
+ const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{
+   'budget.focus':()=>({id:null}),'budget.get':()=>emptyBudget(true),
+   'budget.hookStatus':()=>{calls.push('status');return {state}},
+   'budget.reviewCodexHooks':()=>{calls.push('review');return {token:null,target:'g',command:'c',failed:0,profiles:[]}},
+ }})})
+ assert.ok(view.find({label:'Hooks need approval'}))
+ state='ready' // approved in a Codex terminal's /hooks
+ await view.press({text:'Review Codex hooks'})
+ assert.deepEqual(calls,['status','review','status'])
+ assert.ok(!view.find({label:'Hooks need approval'}))
+ assert.ok(view.find({text:'Hooks connected'}))
+ await view.unmount()
+})
+
+test('an empty review that still reports approval keeps the explicit review path',async()=>{
+ const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{
+   'budget.focus':()=>({id:null}),'budget.get':()=>emptyBudget(true),
+   'budget.hookStatus':()=>({state:'approval'}),
+   'budget.reviewCodexHooks':()=>({token:null,target:'g',command:'c',failed:0,profiles:[]}),
+ }})})
+ await view.press({text:'Review Codex hooks'})
+ assert.ok(view.find({label:'Hooks need approval'}))
+ assert.ok(view.find({text:/No Project Budget hooks are awaiting approval/}))
+ assert.ok(!view.find({text:'Approve shown hooks'}))
+ await view.unmount()
+})
+
+test('an unknown hook state offers a retry',async()=>{
+ let attempts=0
+ const view=await mount(panel,{locale:'ko-KR',persisted:{plugin:{selectedAgent:'claude'}},host:mockHost({requests:{
+   'budget.focus':()=>({id:null}),'budget.get':()=>emptyBudget(true),
+   'budget.hookStatus':()=>{attempts++;if(attempts===1)throw Error('boom');return {state:'ready'}},
+ }})})
+ assert.ok(view.find({label:'훅 상태를 확인하지 못했습니다'}))
+ await view.press({text:'다시 확인'})
+ assert.equal(attempts,2)
+ assert.ok(!view.find({label:'훅 상태를 확인하지 못했습니다'}))
+ assert.deepEqual(view.errors,[])
+ await view.unmount()
+})
+
+test('entering a tab re-checks its hooks, so setup done elsewhere needs no click',async()=>{
+ const states:Record<string,HookState>={codex:'missing',claude:'missing',antigravity:'ready'}
+ const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{
+   'budget.focus':()=>({id:null}),'budget.get':()=>emptyBudget(true),
+   'budget.hookStatus':({agent})=>({state:states[agent]}),
+ }})})
+ assert.ok(view.find({label:'Chat blocking hooks not registered'}))
+ await view.select({label:'AI agent'},'antigravity')
+ assert.ok(!view.find({label:'Chat blocking hooks not registered'}))
+ // Registered from a terminal with setup-hooks.mjs while another tab was open.
+ states.codex='ready'
+ await view.select({label:'AI agent'},'codex')
+ assert.ok(!view.find({label:'Chat blocking hooks not registered'}))
+ assert.ok(view.find({text:'Hooks connected'}))
+ await view.select({label:'AI agent'},'claude')
+ assert.ok(view.find({label:'Chat blocking hooks not registered'}))
+ await view.unmount()
+})
+
 test('shows the project limit',async()=>{
  const budget={enabledAgents:{codex:true,claude:true,antigravity:true},ready:true,error:'',account:33,reset:Date.now()+50000,projects:[{id:'b',name:'Beta',workspaceIds:['w-b'],used:3,limit:35,blocked:false},{id:'a',name:'Alpha',workspaceIds:['w-a'],used:21,limit:20,blocked:true}]}
  const context={workspaceId:'w-a',displayName:'main',branch:'main',terminals:[]}
@@ -171,7 +292,6 @@ test('every agent shows the same sections in the same order',async()=>{
    if(agent==='antigravity') assert.equal(projectReset?.value,new Date(reset+86400000).toLocaleString('en-US',
      {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}))
    assert.ok(view.find({label:'Budget settings'}),agent)
-   assert.ok(view.find({label:'Chat blocking hooks'}),agent)
  }
  await view.unmount()
 })

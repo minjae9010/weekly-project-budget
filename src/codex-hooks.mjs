@@ -83,9 +83,11 @@ export function codexHookApproval({home=os.homedir(),withRpc=withCodex,...option
     const candidates=await agentHookFiles('codex',{home,...options,includeManaged:true})
     const checked=await Promise.allSettled(candidates.map(async file=>{
       const stat=await lstat(file).catch(error=>{if(error.code!=='ENOENT') throw error})
-      if(!stat) return
+      if(!stat) throw Error('Codex profile is missing its hook settings')
       if(!stat.isFile()) throw Error('Codex hook settings are not a regular file')
       const hooks=await withRpc(path.dirname(file),home,call=>matchingHooks(call,home,file,command))
+      if(hooks.length!==events.size || hooks.some(hook=>!pendingTrust(hook) && hook.trustStatus!=='trusted'))
+        throw Error('Codex could not confirm both registered hooks')
       const pending=hooks.filter(pendingTrust)
       if(!pending.length) return
       return {file,hooks:pending.map(hook=>({key:hook.key,hash:hook.currentHash,event:events.get(hook.eventName),matcher:hook.matcher}))}

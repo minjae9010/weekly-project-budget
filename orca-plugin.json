@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "weekly-project-budget",
   "name": "Project Budget",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "license": "MIT",
   "description": "Weekly project budgets and launch limits for Codex, Claude Code, and Antigravity.",
   "engines": {

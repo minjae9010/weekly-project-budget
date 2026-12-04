@@ -146,3 +146,28 @@ export async function installAgentHooks(agent, options={}) {
   }
   return results
 }
+
+// Inspect every profile the registration button targets, including pre-existing setups.
+export async function registrationState(agent, options={}) {
+  const {target,guard,command}=await agentHookDefinition(agent,options.home)
+  if(await current(target)!==guard) return 'missing'
+  const files=await agentHookFiles(agent,{...options,includeManaged:true})
+  const states=await Promise.all(files.map(async file=>{
+    const raw=await current(file)
+    if(raw===null) return 'missing'
+    const config=JSON.parse(raw.replace(/^\uFEFF/,''))
+    if(agent==='claude' && config.disableAllHooks===true) return 'unknown'
+    const hooks=agent==='antigravity' ? config['orca-project-budget'] : config.hooks
+    for(const event of hookEvents[agent]) {
+      const groups=hooks?.[event] ?? []
+      const direct=agent==='antigravity' && event!=='PreToolUse'
+      const handlers=direct ? groups : groups.flatMap(group=>group.hooks??[])
+      if(!handlers.some(hook=>hook.command===command)) return 'missing'
+      const eligible=direct ? groups : groups.filter(group=>!group.matcher || group.matcher==='*').flatMap(group=>group.hooks??[])
+      if(!eligible.some(hook=>hook.type==='command' && hook.command===command && !hook.async && hook.enabled!==false)) return 'unknown'
+    }
+    return 'ready'
+  }))
+  if(states.includes('missing')) return 'missing'
+  return states.includes('unknown') ? 'unknown' : 'ready'
+}

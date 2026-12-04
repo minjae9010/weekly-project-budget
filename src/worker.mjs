@@ -6,7 +6,7 @@ import { savePolicy, denialMessage } from './guard.mjs'
 import { tokenAgents, tokenScanner } from './token-budgets.mjs'
 import { readOrcaAccountUsage } from './orca-account-usage.mjs'
 import { assignAntigravityUsage, readInvocations } from './antigravity.mjs'
-import { installAgentHooks } from './setup.mjs'
+import { installAgentHooks, registrationState } from './setup.mjs'
 import { codexHookApproval } from './codex-hooks.mjs'
 import { randomUUID } from 'node:crypto'
 
@@ -204,6 +204,18 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
   timer = setInterval(()=>{ if(!polling) { polling=true; serial(refresh).finally(()=>{polling=false}).catch(()=>{}) } },5000)
   timer.unref?.()
   orca.panels.handle('budget.get',()=>serial(snapshot))
+  orca.panels.handle('budget.hookStatus',async({agent})=>{
+    if(!supportedAgents.includes(agent)) throw Error('unsupported')
+    try {
+      const state=await registrationState(agent)
+      if(state!=='ready' || agent!=='codex') return {state}
+      const review=await hookApproval.review()
+      if(review.failed) return {state:'unknown'}
+      return {state:review.profiles.length ? 'approval' : 'ready'}
+    } catch {
+      return {state:'unknown'}
+    }
+  })
   orca.panels.handle('budget.installHooks',({agent})=>serial(async()=>{
     if(!supportedAgents.includes(agent)) throw Error('unsupported')
     if(agent==='codex') hookReview=null

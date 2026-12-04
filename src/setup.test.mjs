@@ -3,7 +3,7 @@ import {mkdir,mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises'
 import {spawnSync} from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
-import {agentHookDefinition,installAgentHooks} from './setup.mjs'
+import {agentHookDefinition,installAgentHooks,registrationState} from './setup.mjs'
 import {codexHookApproval} from './codex-hooks.mjs'
 
 async function withTempHome(run) {
@@ -114,4 +114,23 @@ test('Codex approval is limited to reviewed hashes from the registered user hook
    'budget-prompt':{trusted_hash:prompt.currentHash},'budget-tool':{trusted_hash:tool.currentHash},
  }}])
  assert.equal((await approval.review()).profiles.length,0)
+ tool.enabled=false
+ assert.equal((await approval.review()).failed,1)
+}))
+
+test('hook status reads existing profiles and detects partial or disabled registrations',()=>withTempHome(async home=>{
+ const options={home,profile:path.join(home,'orca'),env:{},includeManaged:true}
+ for(const agent of ['codex','claude','antigravity']){
+   assert.equal(await registrationState(agent,options),'missing')
+   const [{file}]=await installAgentHooks(agent,options)
+   assert.equal(await registrationState(agent,options),'ready')
+   const config=JSON.parse(await readFile(file,'utf8'))
+   if(agent==='claude'){
+     await writeFile(file,JSON.stringify({...config,disableAllHooks:true}))
+     assert.equal(await registrationState(agent,options),'unknown')
+   }
+   delete (agent==='antigravity' ? config['orca-project-budget'] : config.hooks).PreToolUse
+   await writeFile(file,JSON.stringify(config))
+   assert.equal(await registrationState(agent,options),'missing')
+ }
 }))

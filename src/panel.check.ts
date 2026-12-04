@@ -1,11 +1,14 @@
 import {defineCheck} from 'orca/testing'
-import type {Agent, Budget} from './protocol'
+import type {Agent, Budget, HookStatus} from './protocol'
 const project = {id:'alpha',name:'Alpha',workspaceIds:['w-a'],limit:20}
-function scenario(used:number, selectedAgent:Agent='codex') {
+function scenario(used:number, selectedAgent:Agent='codex', hooks:HookStatus['state']='ready') {
   const reset=1893456000000
   const usage={tokens:8250,reset,limit:20,blocked:false,error:''}
   return {persisted:{plugin:{selectedAgent}},requests:{
     'budget.focus':()=>({id:'alpha'}),
+    'budget.hookStatus':():HookStatus=>({state:hooks}),
+    'budget.reviewCodexHooks':()=>({token:'t',target:'~/.orca-project-budget/guard.mjs',command:'node guard.mjs',failed:0,
+      profiles:[{file:'~/.codex/hooks.json',hooks:[{event:'UserPromptSubmit',matcher:null},{event:'PreToolUse',matcher:null}]}]}),
     'budget.get':():Budget=>({enabledAgents:{codex:true,claude:true,antigravity:true},ready:true,error:'',reset,account:41,
       budgets:{claude:100000},projects:[{...project,used,blocked:used>=20,agents:{claude:usage},
         antigravity:{used:24,limit:20,blocked:true,reset}}],
@@ -15,5 +18,5 @@ function scenario(used:number, selectedAgent:Agent='codex') {
       }})
   }}
 }
-export default defineCheck({active:scenario(8.25),blocked:scenario(20),claude:scenario(0,'claude'),
-  antigravity:scenario(0,'antigravity')})
+export default defineCheck({active:scenario(8.25),blocked:scenario(20),claude:scenario(0,'claude','missing'),
+  antigravity:scenario(0,'antigravity','unknown'),codexApproval:scenario(8.25,'codex','approval')})

@@ -3,19 +3,25 @@ import {
   Heading, Progress, KeyValue, Collapsible, Input, Button, Switch, Callout,
   EmptyState, Spinner, Tabs, Tab, Separator, type PanelContext, type Tone,
 } from 'orca'
-import type { AccountUsage, Agent, Budget, CodexHookReview } from './protocol'
+import type { AccountUsage, Agent, Budget, CodexHookReview, HookStatus } from './protocol'
 import { copyFor, errorText, languageOf } from './strings'
 
 const data = atom<Budget | null>(null)
 const focused = atom(''), override = atom('')
 const provider = atom<Agent>('selectedAgent', 'codex', {persist: 'plugin'})
 const shareDraft = atom<string | null>(null), totalDraft = atom<string | null>(null)
-const expanded = atom(false), hooksOpen = atom(false), busy = atom(false)
+const expanded = atom(false), busy = atom(false)
 type HookRegistration = {registered:number;failed:number}
 const hookResult = atom<Partial<Record<Agent,HookRegistration>>>({})
 const codexReview = atom<CodexHookReview | null>(null)
 const codexApproval = atom<{approved:number;failed:number} | null>(null)
 const codexReviewError = atom(false)
+/** What the worker last said about this agent's hooks; `checking` keeps the previous state on screen. */
+type HookView = {state: HookStatus['state'] | null; checking: boolean}
+const hookStatus = atom<Partial<Record<Agent, HookView>>>({})
+const hookStates: readonly HookStatus['state'][] = ['missing', 'approval', 'ready', 'unknown']
+const hookRequests: Record<Agent, number> = {codex: 0, claude: 0, antigravity: 0}
+let panelSignal: AbortSignal | undefined
 type Notice = { success: 'saved' | 'totalSaved' | 'on' | 'off' } | { error: string }
 const notice = atom<Notice | null>(null)
 const providers = [
@@ -40,6 +46,7 @@ function clearEdits() {
 const errorMessage = (e: unknown) => e instanceof Error ? e.message : String(e)
 
 export function setup(ctx: PanelContext) {
+  panelSignal = ctx.signal
   let revision = 0, receivedUpdate = false
   async function syncFocus() {
     const current = ++revision
@@ -59,6 +66,7 @@ export function setup(ctx: PanelContext) {
     set(data, update)
   }))
   void syncFocus()
+  void loadHookStatus(selectedAgent())
   void plugin.request('budget.get').then(update => {
     if (!receivedUpdate && !ctx.signal.aborted) set(data, update)
   }).catch(e => { if (!ctx.signal.aborted) set(notice, {error: errorMessage(e)}) })
@@ -84,6 +92,28 @@ async function act(run: () => Promise<Budget>, success: Extract<Notice, {success
   }
 }
 
+/**
+ * Each agent keeps its own answer, and only the newest request per agent may write it, so a slow
+ * answer for one tab never lands on another and an older answer never replaces a newer one.
+ */
+async function loadHookStatus(agent: Agent) {
+  const request = ++hookRequests[agent]
+  const previous = read(hookStatus)[agent]
+  set(hookStatus, {...read(hookStatus), [agent]: {state: previous?.state ?? null, checking: true}})
+  let state: HookStatus['state'] = 'unknown'
+  try {
+    const result = await plugin.request('budget.hookStatus', {agent})
+    if (hookStates.includes(result?.state)) state = result.state
+  } catch { /* shown as unknown with a retry */ }
+  if (request !== hookRequests[agent] || panelSignal?.aborted) return
+  set(hookStatus, {...read(hookStatus), [agent]: {state, checking: false}})
+  if (agent === 'codex' && state !== 'approval') {
+    set(codexReview, null)
+    set(codexReviewError, false)
+  }
+  return state
+}
+
 async function registerChatHooks(agent:Agent) {
   if (read(busy)) return
   set(busy,true)
@@ -92,9 +122,13 @@ async function registerChatHooks(agent:Agent) {
   try {
     const result = await plugin.request('budget.installHooks',{agent})
     set(hookResult,{...read(hookResult),[agent]:result})
-    if(agent==='codex' && result.registered) await loadCodexReview()
   } catch {
     set(hookResult,{...read(hookResult),[agent]:{registered:0,failed:1}})
+  }
+  try {
+    // Registration only writes files; the worker's check decides what is left to do.
+    const state = await loadHookStatus(agent)
+    if(agent==='codex' && state==='approval') await loadCodexReview()
   } finally {
     set(busy,false)
   }
@@ -115,9 +149,16 @@ async function reviewCodexHooks() {
 }
 
 async function loadCodexReview() {
+  let review: CodexHookReview
   try {
-    set(codexReview,await plugin.request('budget.reviewCodexHooks'))
-  } catch { set(codexReviewError,true) }
+    review = await plugin.request('budget.reviewCodexHooks')
+  } catch {
+    set(codexReviewError,true)
+    return
+  }
+  set(codexReview,review)
+  // Nothing left to approve, e.g. after /hooks in a Codex terminal: let the status decide.
+  if(!review.profiles.length && !review.failed) await loadHookStatus('codex')
 }
 
 async function approveCodexHooks(token:string) {
@@ -127,6 +168,7 @@ async function approveCodexHooks(token:string) {
   try {
     set(codexApproval,await plugin.request('budget.approveCodexHooks',{token}))
   } catch { set(codexReviewError,true) }
+  try { await loadHookStatus('codex') }
   finally { set(busy,false) }
 }
 
@@ -199,6 +241,7 @@ export default function Panel() {
   const working = read(busy), feedback = read(notice)
   const registration = read(hookResult)[agent]
   const review = read(codexReview), approval = read(codexApproval)
+  const hooks = read(hookStatus)[agent]
   const errors = [!d?.ready || codex ? d?.error : '', usage?.error].filter((e): e is string => !!e)
 
   const projectCard = p && d ? <Card><Stack gap="sm">
@@ -228,7 +271,56 @@ export default function Panel() {
       onChange={value => act(() => plugin.request('budget.toggle', {agent, value}), value ? 'on' : 'off')}/>
   </Stack></Card> : null
 
+  const codexReviewUi = <Stack gap="sm">
+    {review?.profiles.length ? <Stack gap="xs">
+      <Text size="xs" weight="semibold">{t.reviewScope}</Text>
+      {review.profiles.map(profile => <Stack key={profile.file} gap="xs">
+        <Text size="xs">{profile.file}</Text>
+        <Text size="xs" muted>{profile.hooks.map(hook => hook.event + (hook.matcher ? ' ('+hook.matcher+')' : '')).join(', ')}</Text>
+      </Stack>)}
+      <Text size="xs" muted>{review.target}</Text>
+      <Text size="xs" muted>{review.command}</Text>
+      {review.token ? <Button variant="solid" size="sm" icon="check" disabled={working}
+        onPress={() => approveCodexHooks(review.token!)}>{t.approveCodexHooks}</Button> : null}
+    </Stack> : <Button variant="outline" size="sm" disabled={working}
+      onPress={reviewCodexHooks}>{t.inspectCodexHooks}</Button>}
+    {review && !review.profiles.length && !review.failed ? <Text size="xs" muted>{t.noPendingCodexHooks}</Text> : null}
+    {read(codexReviewError) || review?.failed || approval?.failed
+      ? <Text size="xs" tone="warning">{t.codexApprovalFailed}</Text> : null}
+  </Stack>
+
+  // Once the worker reports `ready`, nothing about registering or approving is shown.
+  const hookBanner = !hooks || (hooks.state === null && hooks.checking)
+    ? <Row gap="xs" align="center"><Spinner label={t.checkingHooks} labelHidden/>
+        <Text size="xs" muted>{t.checkingHooks}</Text></Row>
+    : hooks.state === 'missing' ? <Callout tone="warning" icon="plug" title={t.hookMissingTitle}><Stack gap="sm">
+        <Text size="sm">{t.hookMissing}</Text>
+        <Text size="xs" muted>{t.hookReopen}</Text>
+        {registration ? <Text size="xs" tone="warning">{t.hookSetupFailed}</Text> : null}
+        <Button variant="solid" size="sm" icon="plug" disabled={working || hooks.checking}
+          onPress={() => registerChatHooks(agent)}>{t.registerChatHooks}</Button>
+      </Stack></Callout>
+    : hooks.state === 'approval' ? <Callout tone="warning" icon="warning" title={t.hookApprovalTitle}><Stack gap="sm">
+        <Text size="sm">{t.hookApproval}</Text>
+        <Text size="xs" muted>{t.hookReopen}</Text>
+        {registration?.registered ? <Text size="xs" tone="success">
+          {t.hooksRegistered.replace('{count}', registration.registered.toLocaleString(locale))}</Text> : null}
+        {codex ? codexReviewUi : <Button variant="outline" size="sm" icon="refresh" disabled={working || hooks.checking}
+          onPress={() => loadHookStatus(agent)}>{t.retryHookStatus}</Button>}
+      </Stack></Callout>
+    : hooks.state === 'ready' ? <Row gap="xs" align="center">
+        <Badge tone="success">{t.hooksReadyBadge}</Badge>
+        <Text size="xs" muted>{enabled ? t.hooksReadyDetail : t.hooksReadyPaused}</Text>
+      </Row>
+    : hooks.state === 'unknown' ? <Callout tone="neutral" icon="info" title={t.hookUnknownTitle}><Stack gap="sm">
+        <Text size="sm">{t.hookUnknown}</Text>
+        <Button variant="outline" size="sm" icon="refresh" disabled={working || hooks.checking}
+          onPress={() => loadHookStatus(agent)}>{hooks.checking ? t.checkingHooks : t.retryHookStatus}</Button>
+      </Stack></Callout>
+    : null
+
   const body = <Stack gap="md">
+    {hookBanner}
     {errors.map(error => <Callout key={error} icon="warning" tone="warning">{errorText(error, t)}</Callout>)}
     {!d?.ready && !d?.error && !(feedback && 'error' in feedback) ? <Spinner label={t.loading}/> : null}
     {d?.ready && !p ? <EmptyState icon="folder" title={d.projects.length ? t.pick : t.empty}/> : null}
@@ -254,43 +346,6 @@ export default function Panel() {
         </Stack> : null}
       </Stack>
     </Collapsible> : null}
-    <Collapsible title={t.chatHooks} description={registration?.registered ? undefined : t.hookRegistrationScope}
-      open={read(hooksOpen)} onChange={value => set(hooksOpen, value)}>
-      <Stack gap="sm">
-        <Text size="xs" muted>{t.hook}</Text>
-        <Button variant="outline" size="sm" icon="plug" disabled={working}
-          onPress={() => registerChatHooks(agent)}>{t.registerChatHooks}</Button>
-        {registration?.registered ? <Text size="xs" tone="success">
-          {t.hooksRegistered.replace('{count}', registration.registered.toLocaleString(locale))}
-        </Text> : null}
-        {registration?.failed ? <Text size="xs" tone="warning">{t.hookSetupFailed}</Text> : null}
-        {registration?.registered ? <>
-          <Text size="xs" muted>{codex ? t.reviewCodexHooks : t.reopenAgentChat}</Text>
-          {!enabled ? <Text size="xs" muted>{t.enableChatLimits}</Text> : null}
-        </> : null}
-        {codex ? <>
-          <Button variant="outline" size="sm" disabled={working} onPress={reviewCodexHooks}>{t.inspectCodexHooks}</Button>
-          {review?.profiles.length ? <Stack gap="xs">
-            <Text size="sm" weight="semibold">{t.reviewScope}</Text>
-            {review.profiles.map(profile => <Stack key={profile.file} gap="xs">
-              <Text size="xs">{profile.file}</Text>
-              <Text size="xs" muted>{profile.hooks.map(hook => hook.event + (hook.matcher ? ' ('+hook.matcher+')' : '')).join(', ')}</Text>
-            </Stack>)}
-            <Text size="xs" muted>{review.target}</Text>
-            <Text size="xs" muted>{review.command}</Text>
-            {review.token ? <Button variant="outline" size="sm" disabled={working}
-              onPress={() => approveCodexHooks(review.token!)}>{t.approveCodexHooks}</Button> : null}
-          </Stack> : review && !review.failed ? <Text size="xs" muted>{t.noPendingCodexHooks}</Text> : null}
-          {read(codexReviewError) || review?.failed || approval?.failed
-            ? <Text size="xs" tone="warning">{t.codexApprovalFailed}</Text> : null}
-          {approval?.approved ? <>
-            <Text size="xs" tone="success">{t.codexHooksApproved.replace('{count}',approval.approved.toLocaleString(locale))}</Text>
-            <Text size="xs" muted>{t.reopenAgentChat}</Text>
-            {!enabled ? <Text size="xs" muted>{t.enableChatLimits}</Text> : null}
-          </> : null}
-        </> : null}
-      </Stack>
-    </Collapsible>
     {feedback ? ('success' in feedback ? <Text size="sm" tone="success">{t[feedback.success]}</Text> :
       <Callout icon="error" tone="danger">{errorText(feedback.error, t)}</Callout>) : null}
   </Stack>
@@ -299,7 +354,11 @@ export default function Panel() {
     {d?.projects.length ? <Select label={t.project} value={p?.id || ''} placeholder={t.choose}
       options={d.projects.map(item => ({value: item.id, label: item.name}))}
       onChange={id => { set(override, id); clearEdits() }}/> : null}
-    <Tabs label={t.agent} value={agent} onChange={value => { set(provider, value as Agent); clearEdits() }}>
+    <Tabs label={t.agent} value={agent} onChange={value => {
+      set(provider, value as Agent)
+      clearEdits()
+      void loadHookStatus(value as Agent)
+    }}>
       {providers.map(option => <Tab key={option.value} value={option.value} label={option.label}>
         {option.value === agent ? body : null}
       </Tab>)}
