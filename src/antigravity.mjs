@@ -21,6 +21,12 @@ export async function readInvocations() {
   return [...unique.values()]
 }
 
+// Apply the same precision to displayed usage and enforcement, including previously saved fractions.
+export function projectPercent(window, id) {
+  const used = window.projects[id]
+  return used == null ? null : Number(used.toFixed(10))
+}
+
 export function assignAntigravityUsage(previous, usage, invocations, spaces) {
   if (usage?.state !== 'ok' || !Number.isFinite(usage.observedAt)) return previous
   const at = usage.observedAt
@@ -40,11 +46,14 @@ export function assignAntigravityUsage(previous, usage, invocations, spaces) {
     if (delta > 0) {
       const eligible = invocations.filter(event => event.at > (prior.since ?? prior.at) && event.at <= at &&
         (pool === 'all' || event.pool === pool))
-      const cost = delta / eligible.length
+      const counts = new Map()
       for (const event of eligible) {
         const cwd = normalize(event.cwd)
         const project = roots.find(w => cwd === w.dir || cwd.startsWith(w.dir.endsWith(path.sep) ? w.dir : w.dir + path.sep))
-        if (project) projects[project.id] = (projects[project.id] || 0) + cost
+        if (project) counts.set(project.id, (counts.get(project.id) || 0) + 1)
+      }
+      for (const [id, count] of counts) {
+        projects[id] = (projects[id] || 0) + delta * count / eligible.length
       }
     }
     if (next === previous) next = {...previous}

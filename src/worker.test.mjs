@@ -5,6 +5,37 @@ import {reasonFor} from './guard.mjs'
 
 const accountWeek=(reset,percent)=>async()=>({claude:{state:'ok',windows:[{minutes:10080,reset,percent}]}})
 
+test('Antigravity blocks at exactly 20% after splitting a weekly reading and after restoring fractional usage',async()=>{
+ const cwd=path.resolve('fixture'), at=Date.now(), reset=at+86400000
+ const workspace={id:'w',kind:'worktree',branch:'main',name:'Work',projectId:'p',hostId:'local',path:cwd}
+ const host=mockHost({storage:{language:'en',antigravityWindows:{
+   gemini:{at:at-100,reset,percent:46,projects:{}},
+   'claude-gpt':{at:at-100,reset,percent:55,projects:{restored:19.999999999999996}},
+ }},results:{
+   'workspace.list':{truncated:false,workspaces:[workspace,{...workspace,id:'other',projectId:'restored',path:path.resolve('other')}]},
+   'terminal.list':({workspaceId})=>({truncated:false,terminals:[{id:workspaceId+'-terminal'}]}),
+ }})
+ const calls=Array.from({length:9},(_,i)=>({cwd,at:at-i,pool:'gemini'}))
+ const reading=async()=>({antigravity:{state:'ok',observedAt:at,windows:[{minutes:10080,percent:66,reset,group:'Gemini Models'}]}})
+ let policy
+ const worker=await mountWorker({default:o=>start(o,async()=>[],async value=>{policy={...value,updated:at}},null,null,reading,async()=>calls),deactivate},{host})
+ try {
+   const snapshot=await worker.request('budget.get')
+   assert.equal(snapshot.ready,true,snapshot.error)
+   assert.equal(snapshot.projects.length,2)
+   for(const project of snapshot.projects){
+     assert.equal(project.antigravity.used,20)
+     assert.equal(project.antigravity.blocked,true)
+   }
+   const prompt=()=>worker.hooks.fire('agent.prompt.before',{agent:'antigravity',terminalId:'w-terminal',prompt:'test',inputKind:'orchestration'})
+   assert.match(JSON.stringify(await prompt()),/weekly limit/)
+   assert.ok(reasonFor(policy,cwd,{ORCA_TERMINAL_HANDLE:'t'},at,'antigravity'))
+   await worker.request('budget.limit',{agent:'antigravity',id:'p',limit:21})
+   assert.ok(!JSON.stringify(await prompt()).includes('weekly limit'))
+   assert.equal(reasonFor(policy,cwd,{ORCA_TERMINAL_HANDLE:'t'},at,'antigravity'),undefined)
+ } finally {await worker.deactivate()}
+})
+
 test('hook approval requires a current one-time review',async()=>{
  const host=mockHost({results:{'workspace.list':{workspaces:[],truncated:false}}})
  const privateReview={target:'guard.mjs',command:'node guard.mjs',failed:0,profiles:[{

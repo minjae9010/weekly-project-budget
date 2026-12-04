@@ -5,7 +5,7 @@ import { readWeeklyLimit } from './account.mjs'
 import { savePolicy, denialMessage } from './guard.mjs'
 import { tokenAgents, tokenScanner } from './token-budgets.mjs'
 import { readOrcaAccountUsage } from './orca-account-usage.mjs'
-import { assignAntigravityUsage, readInvocations } from './antigravity.mjs'
+import { assignAntigravityUsage, projectPercent, readInvocations } from './antigravity.mjs'
 import { installAgentHooks, registrationState } from './setup.mjs'
 import { codexHookApproval } from './codex-hooks.mjs'
 import { randomUUID } from 'node:crypto'
@@ -44,7 +44,7 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
     return data.total>0 ? window.percent*((data.used[id]||0)/data.total) : null
   }
   const antigravityBlockReset = id => enabledAgents.antigravity
-    ? Math.max(0,...activeAntigravity().filter(w => (w.projects[id] || 0) >= cap(id,'antigravity')).map(w => w.reset))
+    ? Math.max(0,...activeAntigravity().filter(w => (projectPercent(w,id) ?? 0) >= cap(id,'antigravity')).map(w => w.reset))
     : 0
   const blocked = (id,agent='codex') => {
     if(enabledAgents[agent] !== true)return false
@@ -57,7 +57,7 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
     const agents=Object.fromEntries(tokenAgents.map(a=>[a,{used:claudeShare(id),reset:claudeWeek()?.reset||0,limit:cap(id,a),blocked:blocked(id,a),error:tokens[a]?.error||''}]))
     const windows=activeAntigravity()
     const busiest=windows.filter(w=>Object.hasOwn(w.projects,id)).sort((a,b)=>b.projects[id]-a.projects[id]||b.reset-a.reset)[0]
-    const antigravity={used:busiest?.projects[id] ?? null,
+    const antigravity={used:busiest ? projectPercent(busiest,id) : null,
       limit:cap(id,'antigravity'),blocked:blocked(id,'antigravity'),reset:antigravityBlockReset(id)||busiest?.reset||0}
     return {id,name:group[0].project || group[0].name,limit:cap(id),used:sample.used[id] || 0,blocked:blocked(id),agents,antigravity}
   })})
