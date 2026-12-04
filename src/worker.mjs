@@ -4,13 +4,17 @@ import { estimate, scanner, recordAccount } from './usage.mjs'
 import { readWeeklyLimit } from './account.mjs'
 import { savePolicy, denialMessage } from './guard.mjs'
 import { tokenAgents, tokenScanner } from './token-budgets.mjs'
+import { readOrcaAccountUsage } from './orca-account-usage.mjs'
+import { assignAntigravityUsage, readInvocations } from './antigravity.mjs'
 
 let timer
-const supportedAgents = ['codex', ...tokenAgents]
+const supportedAgents = ['codex', ...tokenAgents, 'antigravity']
 export default function activate(orca) {
-  return start(orca, scanner(process.env.CODEX_HOME || path.join(os.homedir(),'.codex')), savePolicy, readWeeklyLimit, tokenScanner())
+  return start(orca, scanner(process.env.CODEX_HOME || path.join(os.homedir(),'.codex')),
+    savePolicy, readWeeklyLimit, tokenScanner(), readOrcaAccountUsage)
 }
-export function start(orca, scan, writePolicy = async()=>{}, readAccount = null, scanTokens = null) {
+export function start(orca, scan, writePolicy = async()=>{}, readAccount = null, scanTokens = null, readOrcaUsage = null,
+  scanInvocations = readInvocations) {
   let language = Intl.DateTimeFormat().resolvedOptions().locale.startsWith('ko') ? 'ko' : 'en'
   async function updateStatusLabel() {
     if (orca.host.has('statusBar.update')) {
@@ -20,27 +24,66 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
   let budgets={}, shares={}
   const tokens={}
   let account=null, nextRead=0
-  let enabledAgents = {codex: true, claude: true, gemini: true}
+  let accountUsage = {}, nextOrcaRead = 0
+  let antigravityWindows = {}
+  let enabledAgents = {codex: true, claude: true, antigravity: true}
   let limits = {}, managed = {}, spaces = [], sample = {reset:0, account:null, used:{}}, error = '', ready = false
   let queue = Promise.resolve()
   const serial = job => { const running = queue.then(job); queue = running.catch(()=>{}); return running }
   const cap = (id,agent='codex') => (agent==='codex'?limits[id]:shares[agent]?.[id]) ?? 20
+  const activeAntigravity = () => Object.values(antigravityWindows).filter(window => window.reset > Date.now())
+  const antigravityBlockReset = id => enabledAgents.antigravity
+    ? Math.max(0,...activeAntigravity().filter(w => (w.projects[id] || 0) >= cap(id,'antigravity')).map(w => w.reset))
+    : 0
   const blocked = (id,agent='codex') => {
     if(enabledAgents[agent] !== true)return false
     if(agent==='codex')return sample.reset>Date.now() && (sample.used[id]||0)>=cap(id)
+    if(agent==='antigravity')return antigravityBlockReset(id)>0
     const data=tokens[agent]
     return !!(data && data.reset>Date.now() && budgets[agent]>0 && (data.used[id]||0)/budgets[agent]*100>=cap(id,agent))
   }
-  const snapshot = () => ({enabledAgents, ready, error, reset:sample.reset, account:sample.account, budgets,projects:[...new Set(spaces.map(s=>s.projectId))].map(id=>{
+  const snapshot = () => ({enabledAgents, ready, error, reset:sample.reset, account:sample.account, accountUsage, budgets,projects:[...new Set(spaces.map(s=>s.projectId))].map(id=>{
     const group = spaces.filter(s=>s.projectId===id)
     const agents=Object.fromEntries(tokenAgents.map(a=>[a,{tokens:tokens[a]?.used[id]||0,reset:tokens[a]?.reset||0,limit:cap(id,a),blocked:blocked(id,a),error:tokens[a]?.error||''}]))
-    return {id,name:group[0].project || group[0].name,limit:cap(id),used:sample.used[id] || 0,blocked:blocked(id),agents}
+    const windows=activeAntigravity()
+    const measured=windows.some(w => Object.keys(w.projects).length > 0)
+    const antigravity={used:measured ? Math.max(...windows.map(w => w.projects[id] || 0)) : null,
+      limit:cap(id,'antigravity'),blocked:blocked(id,'antigravity')}
+    return {id,name:group[0].project || group[0].name,limit:cap(id),used:sample.used[id] || 0,blocked:blocked(id),agents,antigravity}
   })})
   const publish = () => orca.panels.post('budget.changed',snapshot())
+  async function updateOrcaUsage() {
+    if (!readOrcaUsage || Date.now() < nextOrcaRead) return
+    nextOrcaRead = Date.now() + 30000
+    try {
+      accountUsage = await readOrcaUsage()
+    } catch {
+      const unavailable = {state:'unavailable', windows:[]}
+      accountUsage = {claude:unavailable, antigravity:unavailable}
+    }
+    await serial(async()=>{
+      if (accountUsage.antigravity?.state === 'ok') {
+        try {
+          const windows=assignAntigravityUsage(antigravityWindows,accountUsage.antigravity,await scanInvocations(),spaces)
+          if(windows !== antigravityWindows) {
+            await orca.storage.set('antigravityWindows',windows)
+            antigravityWindows=windows
+            await enforce()
+          }
+        } catch { /* Keep the last confirmed budget on transient failures. */ }
+      }
+      publish()
+    })
+  }
   async function enforce() {
     // Installed native hooks read this boolean first, then the selected agent's blocked flag.
     const enabled = Object.values(enabledAgents).some(Boolean)
-    await writePolicy({enabled, language, reset:sample.reset, resets:Object.fromEntries(tokenAgents.map(a=>[a,tokens[a]?.reset||0])),spaces:spaces.map(s=>({path:s.path,blocked:blocked(s.projectId),agents:Object.fromEntries(tokenAgents.map(a=>[a,blocked(s.projectId,a)]))}))})
+    await writePolicy({enabled, language, reset:sample.reset, resets:Object.fromEntries(tokenAgents.map(a=>[a,tokens[a]?.reset||0])),spaces:spaces.map(s=>{
+      const antigravityReset=antigravityBlockReset(s.projectId)
+      return {path:s.path,blocked:blocked(s.projectId),antigravityReset,agents:{
+        ...Object.fromEntries(tokenAgents.map(a=>[a,blocked(s.projectId,a)])),antigravity:antigravityReset>0,
+      }}
+    })})
     for(const [terminal,id] of Object.entries(managed)) if(blocked(id)) {
       try {
         await orca.host.call('terminal.close',{terminalId:terminal})
@@ -57,6 +100,7 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
     }
   }
   async function refresh() {
+    void updateOrcaUsage().catch(()=>{})
     try {
       const {workspaces,truncated} = await orca.host.call('workspace.list',{})
       if(truncated) throw Error('partial')
@@ -90,13 +134,15 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
     const legacyEnabled = await orca.storage.get('enabled') !== false
     const storedAgents = await orca.storage.get('enabledAgents')
     enabledAgents = Object.fromEntries(supportedAgents.map(agent => [
-      agent, typeof storedAgents?.[agent] === 'boolean' ? storedAgents[agent] : legacyEnabled,
+      agent, typeof storedAgents?.[agent] === 'boolean' ? storedAgents[agent]
+        : agent === 'antigravity' && storedAgents ? true : legacyEnabled,
     ]))
     limits = await orca.storage.get('limits') || {}
     managed = await orca.storage.get('managed') || {}
     account = await orca.storage.get('accountWindow')
     budgets = await orca.storage.get('tokenBudgets') || {}
     shares = await orca.storage.get('tokenShares') || {}
+    antigravityWindows = await orca.storage.get('antigravityWindows') || {}
     await refresh()
     await updateStatusLabel()
   })
@@ -149,7 +195,7 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
     if(agent==='codex'){
       const next = {...limits,[id]:limit}; await orca.storage.set('limits',next); limits=next
     } else {
-      if(!tokenAgents.includes(agent))throw Error('unsupported')
+      if(!supportedAgents.includes(agent))throw Error('unsupported')
       const next={...shares,[agent]:{...shares[agent],[id]:limit}}
       await orca.storage.set('tokenShares',next);shares=next
     }

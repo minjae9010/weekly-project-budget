@@ -2,9 +2,9 @@
   "manifestVersion": 2,
   "id": "weekly-project-budget",
   "name": "Project Budget",
-  "version": "0.6.0",
+  "version": "0.8.0",
   "license": "MIT",
-  "description": "Weekly project budgets and launch limits for Codex, Claude Code, and Gemini CLI.",
+  "description": "Weekly project budgets and launch limits for Codex, Claude Code, and Antigravity.",
   "engines": {
     "orca": ">=1.4.281"
   },

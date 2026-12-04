@@ -1,6 +1,11 @@
-export type TokenAgent = 'claude'|'gemini'
-export type Agent = 'codex'|TokenAgent
-export type Budget = {enabledAgents:Record<Agent,boolean>; ready:boolean; error:string; reset:number; account:number|null; budgets?:Partial<Record<TokenAgent,number>>; projects:{id:string;name:string;used:number;limit:number;blocked:boolean;agents?:Partial<Record<TokenAgent,{tokens:number;reset:number;limit:number;blocked:boolean;error:string}>>}[]}
+export type TokenAgent = 'claude'
+export type Agent = 'codex'|TokenAgent|'antigravity'
+export type AccountAgent = 'claude' | 'antigravity'
+export type AccountUsage = {
+  state: 'ok' | 'pending' | 'unavailable'
+  windows: {percent:number;minutes:number;reset:number | null;group:string | null}[]
+}
+export type Budget = {enabledAgents:Record<Agent,boolean>; ready:boolean; error:string; reset:number; account:number|null; accountUsage?:Partial<Record<AccountAgent,AccountUsage>>; budgets?:Partial<Record<TokenAgent,number>>; projects:{id:string;name:string;used:number;limit:number;blocked:boolean;agents?:Partial<Record<TokenAgent,{tokens:number;reset:number;limit:number;blocked:boolean;error:string}>>;antigravity?:{used:number|null;limit:number;blocked:boolean}}[]}
 declare module 'orca' {
   interface PluginRequests {
     'budget.focus': {input:{language:'en'|'ko'};output:{id:string|null}}

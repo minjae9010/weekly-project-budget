@@ -1,11 +1,10 @@
 import path from 'node:path'
 import os from 'node:os'
-import {createHash} from 'node:crypto'
 import {createReadStream} from 'node:fs'
-import {readFile,readdir,stat} from 'node:fs/promises'
+import {readdir,stat} from 'node:fs/promises'
 import {createInterface} from 'node:readline'
 
-export const tokenAgents=['claude','gemini']
+export const tokenAgents=['claude']
 
 // Use local Monday midnight on both sides of a daylight-saving transition.
 export function weekBounds(now){
@@ -29,27 +28,16 @@ async function collect(dir,found,test){
 }
 function remember(record,row){
   if(!row || typeof row!=='object')return
-  if(row.projectHash)record.hash=row.projectHash
-  if(row.$set){
-    if(row.$set.projectHash)record.hash=row.$set.projectHash
-    for(const m of row.$set.messages || [])remember(record,m)
-  }
-  const claude=row.type==='assistant', usage=row.message?.usage
-  const id=claude?row.message?.id:row.type==='gemini'?row.id:null
+  const usage=row.message?.usage
+  const id=row.type==='assistant' ? row.message?.id : null
   const at=Date.parse(row.timestamp)
-  if(!id || !Number.isFinite(at) || (claude && !usage))return
-  const tokens=claude?['input_tokens','cache_read_input_tokens','cache_creation_input_tokens','output_tokens'].reduce((a,k)=>a+(usage[k]||0),0):row.tokens?.total
+  if(!id || !Number.isFinite(at) || !usage)return
+  const tokens=['input_tokens','cache_read_input_tokens','cache_creation_input_tokens','output_tokens'].reduce((a,k)=>a+(usage[k]||0),0)
   if(!Number.isSafeInteger(tokens)||tokens<0)return
   const existing=record.messages.get(id)
   if(!existing || existing.tokens<=tokens) record.messages.set(id,{at,tokens,cwd:row.cwd})
 }
 async function readUsage(file,record,size){
-  if(file.endsWith('.json')){
-    const data=JSON.parse(await readFile(file,'utf8'))
-    record.hash=data.projectHash
-    for(const m of data.messages || [])remember(record,m)
-    return
-  }
   if(size<=record.offset)return
   const lines=createInterface({input:createReadStream(file,{start:record.offset,end:size-1}),crlfDelay:Infinity})
   // JSONL writers sometimes expose their final partial row. Retry that suffix.
@@ -61,21 +49,17 @@ async function readUsage(file,record,size){
   if(complete)record.offset=size
 }
 export function tokenScanner(roots={
-  claude:path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(),'.claude'),'projects'),
-  gemini:path.join(os.homedir(),'.gemini','tmp')
+  claude:path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(),'.claude'),'projects')
 }){
-  const caches={claude:new Map(),gemini:new Map()}
+  const cache=new Map()
   return async function scan(agent,spaces,now=Date.now()){
     const {start,reset}=weekBounds(now)
     const paths=[]
-    const root=roots[agent],cache=caches[agent]
-    await collect(root,paths,(file,name)=>agent==='claude'?name.endsWith('.jsonl'):
-      /^session-.*\.jsonl?$/.test(name) && file.split(path.sep).includes('chats'))
+    const root=roots[agent]
+    await collect(root,paths,(_,name)=>name.endsWith('.jsonl'))
     const active=new Set()
     const norm=p=>process.platform==='win32'?path.resolve(p).toLowerCase():path.resolve(p)
     const directories=spaces.map(s=>({...s,dir:norm(s.path)})).sort((a,b)=>b.dir.length-a.dir.length)
-    const hashes=new Map()
-    for(const s of spaces) for(const candidate of [s.path,norm(s.path)]) hashes.set(createHash('sha256').update(candidate).digest('hex'),s.projectId)
     const messages=new Map()
     for(const file of paths){
       let info
@@ -83,22 +67,18 @@ export function tokenScanner(roots={
       if(info.mtimeMs<start)continue
       active.add(file)
       let rec=cache.get(file)
-      if(!rec || info.size<rec.offset || (rec.mtime!==info.mtimeMs && (file.endsWith('.json') || rec.size===info.size))){
+      if(!rec || info.size<rec.offset || (rec.mtime!==info.mtimeMs && rec.size===info.size)){
         rec={messages:new Map(),offset:0};cache.set(file,rec)
       }
       if(rec.mtime!==info.mtimeMs || rec.size!==info.size){
         await readUsage(file,rec,info.size)
-        if(agent==='gemini'){
-          const projectDir=file.slice(root.length+1).split(path.sep)[0]
-          try {rec.cwd=(await readFile(path.join(root,projectDir,'.project_root'),'utf8')).trim()}catch(e){if(e.code!=='ENOENT')throw e}
-        }
         rec.size=info.size;rec.mtime=info.mtimeMs
       }
       for(const [id,m] of rec.messages){
         if(m.at<start || m.at>now)continue
-        const cwd=m.cwd || rec.cwd
-        let project=hashes.get(rec.hash)
-        if(cwd){const dir=norm(cwd);project=directories.find(s=>s.dir===dir || dir.startsWith(s.dir.endsWith(path.sep)?s.dir:s.dir+path.sep))?.projectId}
+        if(!m.cwd)continue
+        const dir=norm(m.cwd)
+        const project=directories.find(s=>s.dir===dir || dir.startsWith(s.dir.endsWith(path.sep)?s.dir:s.dir+path.sep))?.projectId
         if(project && (!messages.has(id)||messages.get(id).tokens<m.tokens))messages.set(id,{project,tokens:m.tokens})
       }
     }

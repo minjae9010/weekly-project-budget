@@ -1,9 +1,9 @@
 import {
-  atom, read, set, env, on, plugin, Stack, Row, Select, RadioGroup, Card, Text, Badge,
-  Heading, Progress, KeyValue, Separator, Collapsible, Input, Button, Switch, Callout,
+  atom, read, set, env, on, plugin, Stack, Row, Select, Card, Text, Badge,
+  Heading, Progress, KeyValue, Collapsible, Input, Button, Switch, Callout,
   EmptyState, Spinner, type PanelContext,
 } from 'orca'
-import type { Agent, Budget } from './protocol'
+import type { AccountUsage, Agent, Budget } from './protocol'
 import { copyFor, errorText, languageOf } from './strings'
 
 const data = atom<Budget | null>(null)
@@ -15,8 +15,12 @@ type Notice = { success: 'saved' | 'totalSaved' | 'on' | 'off' } | { error: stri
 const notice = atom<Notice | null>(null)
 const providers = [
   {value: 'codex', label: 'Codex'}, {value: 'claude', label: 'Claude Code'},
-  {value: 'gemini', label: 'Gemini CLI'},
+  {value: 'antigravity', label: 'Antigravity'},
 ]
+const selectedAgent = () => {
+  const id = read(provider)
+  return providers.some(option => option.value === id) ? id : 'codex'
+}
 
 function selectedProject() {
   const projects = read(data)?.projects
@@ -59,8 +63,8 @@ async function act(run: () => Promise<Budget>, success: Extract<Notice, {success
   if (read(busy)) return
   set(busy, true)
   set(notice, null)
-  const project = selectedProject()?.id, agent = read(provider)
-  const sameView = () => project === selectedProject()?.id && agent === read(provider)
+  const project = selectedProject()?.id, agent = selectedAgent()
+  const sameView = () => project === selectedProject()?.id && agent === selectedAgent()
   try {
     set(data, await run())
     if (sameView()) {
@@ -75,23 +79,55 @@ async function act(run: () => Promise<Budget>, success: Extract<Notice, {success
   }
 }
 
+function accountResetLabel(reset: number, locale: string) {
+  return new Date(reset).toLocaleString(locale, {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'})
+}
+
+function AccountCard({usage, locale, percent}: {
+  usage?: AccountUsage
+  locale: string
+  percent: (value: number) => string
+}) {
+  const t = copyFor(locale)
+  return <Card title={t.account}><Stack gap="sm">
+    {usage?.state === 'ok' ? usage.windows.map((window, index) => {
+      const duration = window.minutes === 10080 ? t.weeklyQuota : window.minutes === 300 ? t.sessionQuota : t.otherQuota
+      const label = window.group ? window.group + ' · ' + duration : duration
+      return <Stack key={index} gap="xs">
+        <Text weight="semibold">{label}</Text>
+        <Progress label={label} labelHidden value={window.percent}/>
+        <KeyValue items={[
+          {label: t.usedQuota, value: percent(window.percent)},
+          {label: t.remainingQuota, value: percent(100 - window.percent)},
+          ...(window.reset ? [{label: t.reset, value: accountResetLabel(window.reset, locale)}] : []),
+        ]}/>
+      </Stack>
+    }) : <Text muted>{usage?.state === 'unavailable' ? t.accountUnavailable : t.accountPending}</Text>}
+  </Stack></Card>
+}
+
 export default function Panel() {
   const locale = env.locale || 'en', t = copyFor(locale)
   const percent = (n: number) => (n / 100).toLocaleString(locale, {style: 'percent', maximumFractionDigits: 2})
-  const d = read(data), p = selectedProject(), agent = read(provider)
-  const codex = agent === 'codex', usage = codex ? undefined : p?.agents?.[agent]
-  const total = codex ? 0 : d?.budgets?.[agent] ?? 0
-  const cap = codex ? p?.limit ?? 20 : usage?.limit ?? 20
-  const used = codex ? p?.used ?? 0 : usage?.tokens ?? 0
+  const d = read(data), p = selectedProject(), agent = selectedAgent()
+  const agentSelect = <Select label={t.agent} options={providers} value={agent}
+    onChange={value => { set(provider, value as Agent); clearEdits() }}/>
+  const antigravity = agent === 'antigravity'
+  const projectQuota = antigravity ? p?.antigravity : undefined
+
+  const codex = agent === 'codex', usage = agent === 'claude' ? p?.agents?.claude : undefined
+  const total = agent === 'claude' ? d?.budgets?.claude ?? 0 : 0
+  const cap = codex ? p?.limit ?? 20 : projectQuota?.limit ?? usage?.limit ?? 20
+  const used = codex ? p?.used ?? 0 : antigravity ? projectQuota?.used ?? 0 : usage?.tokens ?? 0
   const reset = codex ? d?.reset : usage?.reset
-  const measured = !!d?.ready && (codex ? d.account != null : !!usage?.reset)
-  const hasLimit = codex || total > 0
-  const blocked = codex ? p?.blocked : usage?.blocked
+  const measured = !!d?.ready && (codex ? d.account != null : antigravity ? projectQuota?.used != null : !!usage?.reset)
+  const hasLimit = codex || antigravity || total > 0
+  const blocked = codex ? p?.blocked : antigravity ? projectQuota?.blocked : usage?.blocked
   const enabled = d?.enabledAgents[agent] ?? false
   const agentName = providers.find(item => item.value === agent)!.label
-  const weeklyShare = measured && hasLimit ? (codex ? used : used / total * 100) : null
-  const allProjectsShare = !codex && weeklyShare !== null && d
-    ? d.projects.reduce((sum, project) => sum + (project.agents?.[agent]?.tokens ?? 0), 0) / total * 100
+  const weeklyShare = measured && hasLimit ? (agent === 'claude' ? used / total * 100 : used) : null
+  const allProjectsShare = agent === 'claude' && weeklyShare !== null && d
+    ? d.projects.reduce((sum, project) => sum + (project.agents?.claude?.tokens ?? 0), 0) / total * 100
     : null
   const status = !enabled ? t.paused : !hasLimit ? t.noTotal : !measured ? t.pending : blocked ? t.reached : t.within
   const share = read(shareDraft), budget = read(totalDraft)
@@ -103,8 +139,10 @@ export default function Panel() {
     {d?.projects.length ? <Select label={t.project} value={p?.id || ''} placeholder={t.choose}
       options={d.projects.map(item => ({value: item.id, label: item.name}))}
       onChange={id => { set(override, id); clearEdits() }}/> : null}
-    <RadioGroup label={t.agent} labelHidden orientation="horizontal" options={providers} value={agent}
-      onChange={value => { set(provider, value as Agent); clearEdits() }}/>
+    {agentSelect}
+    <Switch label={t.enforce.replace('{agent}', agentName)} checked={enabled} disabled={!d || working}
+      onChange={value => act(() => plugin.request('budget.toggle', {agent, value}), value ? 'on' : 'off')}/>
+    {agent !== 'codex' ? <AccountCard usage={d?.accountUsage?.[agent]} locale={locale} percent={percent}/> : null}
     {errors.map(error => <Callout key={error} icon="warning" tone="warning">{errorText(error, t)}</Callout>)}
     {!d?.ready && !d?.error && !(feedback && 'error' in feedback) ? <Spinner label={t.loading}/> : null}
     {d?.ready && !p ? <EmptyState icon="folder" title={d.projects.length ? t.pick : t.empty}/> : null}
@@ -112,19 +150,18 @@ export default function Panel() {
       <Row justify="between" wrap><Text weight="semibold">{t.weekly}</Text>
         <Badge tone={blocked && enabled ? 'danger' : status === t.within ? 'success' : 'neutral'}>{status}</Badge></Row>
       <Stack gap="xs"><Heading>{weeklyShare === null ? '—' : percent(weeklyShare)}</Heading>
-        <Text size="xs" muted>{codex ? t.estimated : t.configuredShare}</Text></Stack>
+        <Text size="xs" muted>{codex ? t.estimated : antigravity ? t.antigravityEstimate : t.configuredShare}</Text></Stack>
       {weeklyShare !== null ? <Progress label={t.progress} labelHidden value={Math.min(100, 100 * weeklyShare / cap)}/> : null}
       <KeyValue items={[
         {label: t.allocated, value: percent(cap)},
         {label: t.remaining, value: weeklyShare === null ? '—' : percent(Math.max(0, cap - weeklyShare))},
         ...(codex && d.account != null ? [{label: t.account, value: percent(d.account)}] : []),
-        ...(!codex ? [{label: t.allProjects, value: allProjectsShare === null ? '—' : percent(allProjectsShare)}] : []),
-        ...(reset ? [{label: t.reset, value: new Date(reset).toLocaleString(locale,
-          {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'})}] : []),
+        ...(agent === 'claude' ? [{label: t.allProjects, value: allProjectsShare === null ? '—' : percent(allProjectsShare)}] : []),
+        ...(reset ? [{label: t.reset, value: accountResetLabel(reset, locale)}] : []),
       ]}/>
       {codex && !measured ? <Text size="sm" muted>{t.noQuota}</Text> : null}
     </Stack></Card> : null}
-    {d && (p || !codex) ? <Collapsible title={t.settings} description={!hasLimit ? t.setupTotal : undefined} open={read(expanded)}
+    {d && (p || agent === 'claude') ? <Collapsible title={t.settings} description={!hasLimit ? t.setupTotal : undefined} open={read(expanded)}
       onChange={value => set(expanded, value)}>
       <Stack gap="md">
         {p ? <Stack gap="xs"><Input label={t.limit} value={share ?? String(cap)} disabled={working}
@@ -132,8 +169,9 @@ export default function Panel() {
           {share !== null && !validShare ? <Text size="xs" tone="danger">{t.invalidLimit}</Text> : null}
           <Button size="sm" variant="outline" disabled={working || !validShare || Number(share) === cap}
             onPress={() => act(() => plugin.request('budget.limit', {id: p.id, agent, limit: Number(share)}), 'saved')}>{t.save}</Button>
+          {!enabled ? <Text size="xs" tone="warning">{t.savePaused}</Text> : null}
         </Stack> : null}
-        {!codex ? <Stack gap="xs"><Input label={t.total} value={budget ?? String(total)} disabled={working}
+        {agent === 'claude' ? <Stack gap="xs"><Input label={t.total} value={budget ?? String(total)} disabled={working}
           invalid={budget !== null && !validBudget} onChange={v => { set(totalDraft, v); set(notice, null) }}/>
           <Text size="xs" muted>{budget !== null && !validBudget ? t.invalidTotal : t.tokenHint}</Text>
           <Button size="sm" variant="outline" disabled={working || !validBudget || Number(budget) === total}
@@ -142,9 +180,6 @@ export default function Panel() {
         <Text size="xs" muted>{t.hook}</Text>
       </Stack>
     </Collapsible> : null}
-    <Separator/>
-    <Switch label={t.enforce.replace('{agent}', agentName)} checked={enabled} disabled={!d || working}
-      onChange={value => act(() => plugin.request('budget.toggle', {agent, value}), value ? 'on' : 'off')}/>
     {feedback ? ('success' in feedback ? <Text size="sm" tone="success">{t[feedback.success]}</Text> :
       <Callout icon="error" tone="danger">{errorText(feedback.error, t)}</Callout>) : null}
   </Stack>
