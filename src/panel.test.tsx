@@ -316,3 +316,128 @@ test('every agent shows the same sections in the same order',async()=>{
  }
  await view.unmount()
 })
+
+test('installed hooks can be removed from the agent tab after an inline confirmation',async()=>{
+ const calls:string[]=[]
+ let state:{state:HookState;installed:boolean;file:string}={state:'ready',installed:true,file:'home/.claude/settings.json'}
+ const view=await mount(panel,{locale:'en-US',persisted:{plugin:{selectedAgent:'claude'}},host:mockHost({requests:{
+   'budget.focus':()=>({id:null}),'budget.get':()=>emptyBudget(true),
+   'budget.hookStatus':({agent})=>{calls.push('status:'+agent);return state},
+   'budget.removeHooks':input=>{
+     calls.push('remove:'+JSON.stringify(input))
+     state={state:'missing',installed:false,file:'home/.claude/settings.json'}
+     return {removed:1,failed:0,revoked:0,trustLeft:0}
+   },
+ }})})
+ assert.ok(view.find({text:'Hooks connected'}))
+ await view.press({text:'Remove hooks'})
+ assert.ok(view.find({text:/Remove the Project Budget hooks from home\/\.claude\/settings\.json\?/}))
+ await view.press({text:'Cancel'})
+ assert.ok(!view.find({text:'Remove'}))
+ assert.deepEqual(calls,['status:claude'])
+ await view.press({text:'Remove hooks'})
+ await view.press({text:'Remove'})
+ assert.deepEqual(calls,['status:claude','remove:{"agents":["claude"]}','status:claude'])
+ assert.ok(view.find({text:'Removed Project Budget hooks from 1 settings file(s).'}))
+ assert.ok(view.find({label:'Chat blocking hooks not registered'}))
+ assert.ok(view.find({text:'Settings file: home/.claude/settings.json'}))
+ assert.ok(!view.find({text:'Remove hooks'}))
+ await view.unmount()
+})
+
+test('a partial hook removal is reported as a warning instead of success',async()=>{
+ const view=await mount(panel,{locale:'ko-KR',host:mockHost({requests:{
+   'budget.focus':()=>({id:null}),'budget.get':()=>emptyBudget(true),
+   'budget.hookStatus':()=>({state:'unknown',installed:true,file:'f'}),
+   'budget.removeHooks':()=>({removed:1,failed:1,revoked:0,trustLeft:2}),
+ }})})
+ await view.press({text:'훅 제거'})
+ await view.press({text:'제거'})
+ assert.ok(view.find({text:/일부 훅 설정을 수정하지 못했습니다/}))
+ assert.ok(view.find({text:/Codex 훅 승인 기록 2개를 지우지 못했습니다/}))
+ assert.notEqual(view.find({text:/설정 파일 1개에서/})?.props.tone,'success')
+ assert.ok(view.find({label:'훅 상태를 확인하지 못했습니다'}))
+ await view.unmount()
+})
+
+test('hook problems with the Codex executable or an Orca-managed home explain what to do',async()=>{
+ const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{
+   'budget.focus':()=>({id:null}),'budget.get':()=>emptyBudget(true),
+   'budget.hookStatus':({agent})=>agent==='codex' ? {state:'unknown',installed:false,file:'f',reason:'codexMissing'}
+     : {state:'missing',installed:false,file:null,reason:'orcaManagedHome'},
+ }})})
+ assert.ok(view.find({text:/Codex was not found on PATH/}))
+ assert.ok(!view.find({text:'Remove hooks'}))
+ await view.select({label:'AI agent'},'claude')
+ assert.ok(view.find({text:/Project Budget does not change Orca-managed profiles/}))
+ assert.ok(!view.find({text:'Register chat blocking hooks'}))
+ await view.unmount()
+})
+
+test('Budget settings set the Codex executable and remove every hook without a selected project',async()=>{
+ const calls:string[]=[]
+ let configured:string|null=null
+ const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{
+   'budget.focus':()=>({id:null}),'budget.get':()=>emptyBudget(true),
+   'budget.hookStatus':({agent})=>{calls.push('status:'+agent);return {state:'missing',installed:false,file:null}},
+   'budget.codexPath':input=>{
+     calls.push('path:'+JSON.stringify(input))
+     if(input?.path!==undefined){
+       if(input.path==='bad') throw Error('codexPathInvalid')
+       configured=input.path
+     }
+     return configured ? {path:configured,resolved:configured} : {path:null,resolved:null,error:'codexMissing'}
+   },
+   'budget.removeHooks':input=>{calls.push('remove:'+JSON.stringify(input));return {removed:0,failed:0,revoked:0,trustLeft:0}},
+ }})})
+ assert.ok(!view.find({label:'Project share (%)'}))
+ await view.toggle({label:'Budget settings'})
+ assert.ok(!view.find({label:'Project share (%)'}))
+ assert.ok(view.find({text:/Codex was not found on PATH/}))
+ assert.equal(view.find({text:'Use PATH'})?.props.disabled,true)
+ await view.type({label:'Codex executable (optional)'},'bad',{replace:true})
+ await view.press({text:'Save path'})
+ assert.ok(view.find({text:/The Codex executable is not valid/}))
+ await view.type({label:'Codex executable (optional)'},'/opt/codex/bin/codex',{replace:true})
+ await view.press({text:'Save path'})
+ assert.ok(view.find({text:'Using: /opt/codex/bin/codex'}))
+ assert.ok(view.find({text:'Codex executable saved.'}))
+ await view.press({text:'Use PATH'})
+ assert.ok(view.find({text:'Codex executable cleared. PATH is used.'}))
+ assert.deepEqual(calls.filter(call=>call.startsWith('path:')),
+   ['path:{}','path:{"path":"bad"}','path:{"path":"/opt/codex/bin/codex"}','path:{"path":null}'])
+ calls.length=0
+ await view.press({text:'Remove all Project Budget hooks'})
+ assert.ok(view.find({text:/Remove the Project Budget hooks for every agent\?/}))
+ await view.press({text:'Remove'})
+ assert.deepEqual(calls.slice(0,1),['remove:{}'])
+ assert.deepEqual(calls.slice(1).sort(),['status:antigravity','status:claude','status:codex'])
+ assert.ok(view.find({text:'No Project Budget hooks were left to remove.'}))
+ assert.deepEqual(view.errors,[])
+ await view.unmount()
+})
+
+test('the removal confirmation lists every settings file that holds Project Budget hooks',async()=>{
+ const files=['home/.codex/hooks.json','custom/codex/hooks.json']
+ const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{
+   'budget.focus':()=>({id:null}),'budget.get':()=>emptyBudget(true),
+   'budget.hookStatus':()=>({state:'ready',installed:true,file:files[0],files}),
+ }})})
+ await view.press({text:'Remove hooks'})
+ assert.ok(view.find({text:/from home\/\.codex\/hooks\.json, custom\/codex\/hooks\.json\?/}))
+ await view.unmount()
+})
+
+test('approvals left after removal show only the approval guidance',async()=>{
+ const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{
+   'budget.focus':()=>({id:null}),'budget.get':()=>emptyBudget(true),
+   'budget.hookStatus':()=>({state:'ready',installed:true,file:'f'}),
+   'budget.removeHooks':()=>({removed:1,failed:0,revoked:0,trustLeft:2}),
+ }})})
+ await view.press({text:'Remove hooks'})
+ await view.press({text:'Remove'})
+ assert.ok(view.find({text:/Could not remove 2 Codex hook approval\(s\)\. Fix the Codex executable setting/}))
+ assert.ok(!view.find({text:/Some hook settings could not be updated/}))
+ assert.notEqual(view.find({text:/Removed Project Budget hooks from 1/})?.props.tone,'success')
+ await view.unmount()
+})

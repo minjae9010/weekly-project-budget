@@ -1,14 +1,26 @@
 import path from 'node:path'
 import os from 'node:os'
-import {appendFile, mkdir, writeFile, readFile, rename} from 'node:fs/promises'
+import {appendFile, mkdir, open, readdir, writeFile, readFile, rename, stat, unlink} from 'node:fs/promises'
 import {pathToFileURL} from 'node:url'
 import {createHash} from 'node:crypto'
+import {setTimeout as delay} from 'node:timers/promises'
 
 const folder = path.join(os.homedir(), '.orca-project-budget')
 const file = path.join(folder, 'policy.json')
 export const antigravityJournal = path.join(folder, 'antigravity-invocations.jsonl')
+export async function hasInstalledGuard(home=os.homedir()) {
+  try {
+    const entries=await readdir(path.join(home,'.orca-project-budget'),{withFileTypes:true})
+    return entries.some(entry=>entry.isFile() &&
+      /^(?:project-budget-[0-9a-f]{16}\.mjs|weekly-budget-[0-9a-f]{16}\.cmd)$/.test(entry.name))
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return false
+    throw error
+  }
+}
+
 export async function savePolicy(policy) {
-  await mkdir(folder, {recursive:true})
+  await mkdir(folder, {recursive:true,mode:0o700})
   const temp = file + '.' + process.pid + '.tmp'
   await writeFile(temp, JSON.stringify({...policy, updated:Date.now()}), {mode:0o600})
   await rename(temp, file)
@@ -42,8 +54,35 @@ async function recordAntigravityInvocation(event, cwd) {
   if (typeof event.conversationId !== 'string' || !Number.isInteger(event.invocationNum) || !cwd) return
   const id = createHash('sha256').update(JSON.stringify([event.conversationId,event.invocationNum,event.initialNumSteps])).digest('hex')
   const row = {id, cwd, at:Date.now(), pool:antigravityPool(event.modelName)}
-  await mkdir(folder,{recursive:true})
-  await appendFile(antigravityJournal,JSON.stringify(row)+'\n',{mode:0o600})
+  await mkdir(folder,{recursive:true,mode:0o700})
+  await withJournalLock(antigravityJournal,()=>appendFile(antigravityJournal,JSON.stringify(row)+'\n',{mode:0o600}),{wait:true})
+}
+
+export async function withJournalLock(journal,run,{wait=false}={}) {
+  const lock=journal+'.lock'
+  const deadline=Date.now()+2000
+  let handle
+  while (!handle) {
+    try {
+      handle=await open(lock,'wx',0o600)
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error
+      if (!wait) return
+      if (Date.now() >= deadline) {
+        // 오래된 잠금이 남아도 호출 기록은 계속 쓰되, 잠금 중에는 트리밍하지 않는다.
+        const entry=await stat(lock).catch(err=>{if(err.code !== 'ENOENT') throw err})
+        if (!entry) continue
+        if (Date.now()-entry.mtimeMs > 60000) return run()
+        throw error
+      }
+      await delay(20)
+    }
+  }
+  try {
+    return await run()
+  } finally {
+    await handle.close().finally(()=>unlink(lock).catch(()=>{}))
+  }
 }
 export function denialOutput(agent, event, reason) {
   if (agent === 'antigravity' && event === 'PreInvocation') return {

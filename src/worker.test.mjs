@@ -1,6 +1,6 @@
 import {test,assert,mockHost,mountWorker} from 'orca/testing'
 import path from 'node:path'
-import {start,deactivate} from './worker.mjs'
+import {start,deactivate,accountRetryDelay} from './worker.mjs'
 import {reasonFor} from './guard.mjs'
 
 const accountWeek=(reset,percent)=>async()=>({claude:{state:'ok',windows:[{minutes:10080,reset,percent}]}})
@@ -58,14 +58,15 @@ test('hook approval requires a current one-time review',async()=>{
  await worker.deactivate()
 })
 
-test('lowering the cap stops only the managed terminal and blocks relaunch',async()=>{
+test('lowering the cap blocks relaunch without closing any terminal',async()=>{
  const cwd=path.resolve('fixture'), now=Date.now(), reset=now+86400000
  const events=[41,54].map((percent,i)=>({cwd,weight:10,reset,percent,at:now-5+i}))
- const host=mockHost({storage:{language:'ko',managed:{owned:'p'}},results:{'workspace.list':{truncated:false,workspaces:[{id:'w',kind:'worktree',branch:'main',name:'main',projectId:'p',project:'Project',hostId:'local',path:cwd}]},'terminal.close':{closed:true}}})
+ // 이전 버전이 남긴 managed 저장값이 있어도 터미널을 닫지 않습니다.
+ const host=mockHost({storage:{language:'ko',managed:{owned:'p'}},results:{'workspace.list':{truncated:false,workspaces:[{id:'w',kind:'worktree',branch:'main',name:'main',projectId:'p',project:'Project',hostId:'local',path:cwd}]}}})
  const worker=await mountWorker({default:orca=>start(orca,async()=>events),deactivate},{host})
  const snapshot=await worker.request('budget.limit',{id:'p',limit:10})
  assert.equal(snapshot.projects[0].blocked,true)
- assert.deepEqual(host.callsOf('terminal.close'),[{terminalId:'owned'}])
+ assert.deepEqual(host.callsOf('terminal.close'),[])
  const launch={workspaceId:'w',workspaceKind:'worktree',agent:'codex',command:'codex',env:{}}
  const deniedLaunch=await worker.hooks.fire('agent.launch.before',launch)
  assert.ok(JSON.stringify(deniedLaunch).includes('한도'))
@@ -160,4 +161,115 @@ test('each AI uses its own project allocation and weekly denominator',async()=>{
  const relaxed=await worker.request('budget.limit',{id:'p',agent:'claude',limit:30})
  assert.equal(relaxed.projects[0].agents.claude.blocked,false)
  await worker.deactivate()
+})
+
+const emptyHost=(storage={})=>mockHost({storage,results:{'workspace.list':{workspaces:[],truncated:false}}})
+
+test('removing hooks revokes Codex approvals before removing files, cleans guards and voids a pending review',async()=>{
+ const calls=[]
+ const approval={
+   review:async()=>({target:'g',command:'c',failed:0,profiles:[{file:'hooks.json',hooks:[{event:'PreToolUse',key:'k',hash:'h',matcher:null}]}]}),
+   approve:async()=>{calls.push('approve');return {approved:1,failed:0}},
+   revoke:async()=>{calls.push('revoke');return {revoked:2,failed:0,trustLeft:0}},
+ }
+ const remove=async agent=>{calls.push('remove:'+agent);return [{file:agent+'.json',removed:agent!=='antigravity'}]}
+ const clean=async()=>{calls.push('clean');return {deleted:[],kept:[]}}
+ const worker=await mountWorker({default:o=>start(o,async()=>[],undefined,null,null,null,undefined,async()=>[],approval,remove,clean),deactivate},{host:emptyHost()})
+ try {
+   const review=await worker.request('budget.reviewCodexHooks')
+   assert.ok(review.token)
+   assert.deepEqual(await worker.request('budget.removeHooks',{}),{removed:2,failed:0,revoked:2,trustLeft:0})
+   assert.deepEqual(calls,['revoke','remove:codex','remove:claude','remove:antigravity','clean'])
+   await assert.rejects(()=>worker.request('budget.approveCodexHooks',{token:review.token}))
+   assert.ok(!calls.includes('approve'))
+   calls.length=0
+   assert.deepEqual(await worker.request('budget.removeHooks',{agents:['claude']}),{removed:1,failed:0,revoked:0,trustLeft:0})
+   assert.deepEqual(calls,['remove:claude','clean'])
+   await assert.rejects(()=>worker.request('budget.removeHooks',{agents:['other']}))
+ } finally {await worker.deactivate()}
+})
+
+test('a hook removal that partly fails still removes the rest and reports what is left',async()=>{
+ const calls=[]
+ const approval={review:async()=>({profiles:[],failed:0}),revoke:async()=>{calls.push('revoke');throw Error('codexMissing')}}
+ const remove=async agent=>{
+   calls.push('remove:'+agent)
+   if(agent==='claude') throw Error('locked')
+   return [{file:agent+'.json',removed:true},{file:agent+'-other.json',removed:false,error:Error('changed')}]
+ }
+ const worker=await mountWorker({default:o=>start(o,async()=>[],undefined,null,null,null,undefined,async()=>[],approval,remove,async()=>{throw Error('busy')}),deactivate},{host:emptyHost()})
+ try {
+   assert.deepEqual(await worker.request('budget.removeHooks'),{removed:2,failed:3,revoked:0,trustLeft:1})
+   assert.deepEqual(calls,['revoke','remove:codex','remove:claude','remove:antigravity'])
+ } finally {await worker.deactivate()}
+})
+
+test('hook status passes the settings file, installation and Codex executable problems to the panel',async()=>{
+ const states={
+   codex:{state:'ready',installed:true,file:'codex/hooks.json'},
+   claude:{state:'missing',installed:true,file:'claude/settings.json'},
+ }
+ const check=async agent=>{
+   if(agent==='antigravity') throw Error('orcaManagedHome')
+   return states[agent]
+ }
+ let reviewError=Error('codexMissing')
+ const approval={review:async()=>{if(reviewError) throw reviewError;return {profiles:[{file:'f',hooks:[]}],failed:0}}}
+ const worker=await mountWorker({default:o=>start(o,async()=>[],undefined,null,null,null,undefined,
+   async()=>{throw Error('orcaManagedHome')},approval,undefined,undefined,check),deactivate},{host:emptyHost()})
+ try {
+   assert.deepEqual(await worker.request('budget.hookStatus',{agent:'codex'}),
+     {state:'unknown',installed:true,file:'codex/hooks.json',reason:'codexMissing'})
+   reviewError=null
+   assert.deepEqual(await worker.request('budget.hookStatus',{agent:'codex'}),
+     {state:'approval',installed:true,file:'codex/hooks.json'})
+   assert.deepEqual(await worker.request('budget.hookStatus',{agent:'claude'}),
+     {state:'missing',installed:true,file:'claude/settings.json'})
+   assert.deepEqual(await worker.request('budget.hookStatus',{agent:'antigravity'}),{state:'unknown',reason:'orcaManagedHome'})
+   assert.deepEqual(await worker.request('budget.installHooks',{agent:'claude'}),{registered:0,failed:1,reason:'orcaManagedHome'})
+ } finally {await worker.deactivate()}
+})
+
+test('the Codex executable path is validated, stored, used for account reads and cleared',async()=>{
+ const host=emptyHost({codexPath:'/abs/saved/codex'})
+ const configured=[]
+ const readAccount=async options=>{configured.push(options?.configured);throw Error('codexMissing')}
+ const resolve=async({configured})=>{if(configured) return configured;throw Error('codexMissing')}
+ const validate=async value=>{if(!value.startsWith('/abs/')) throw Error('relative');return value}
+ const worker=await mountWorker({default:o=>start(o,async()=>[],undefined,readAccount,null,null,undefined,async()=>[],
+   {review:async()=>({profiles:[],failed:0})},undefined,undefined,undefined,resolve,validate),deactivate},{host})
+ try {
+   const snapshot=await worker.request('budget.get')
+   assert.equal(snapshot.error,'codexMissing')
+   assert.equal(configured[0],'/abs/saved/codex')
+   assert.deepEqual(await worker.request('budget.codexPath',{}),{path:'/abs/saved/codex',resolved:'/abs/saved/codex'})
+   await assert.rejects(()=>worker.request('budget.codexPath',{path:'relative/codex'}),/codexPathInvalid/)
+   assert.equal(host.data().storage.codexPath,'/abs/saved/codex')
+   assert.deepEqual(await worker.request('budget.codexPath',{path:'  /abs/new/codex  '}),{path:'/abs/new/codex',resolved:'/abs/new/codex'})
+   assert.equal(host.data().storage.codexPath,'/abs/new/codex')
+   assert.deepEqual(await worker.request('budget.codexPath',{path:''}),{path:null,resolved:null,error:'codexMissing'})
+   assert.equal(host.data().storage.codexPath,null)
+ } finally {await worker.deactivate()}
+})
+
+test('remaining Codex approvals are reported once, not also as failed settings files',async()=>{
+ const approval={review:async()=>({profiles:[],failed:0}),revoke:async()=>({revoked:0,failed:1,trustLeft:2})}
+ const remove=async agent=>[{file:agent+'.json',removed:true}]
+ const worker=await mountWorker({default:o=>start(o,async()=>[],undefined,null,null,null,undefined,async()=>[],approval,remove,async()=>({})),deactivate},{host:emptyHost()})
+ try {
+   assert.deepEqual(await worker.request('budget.removeHooks',{agents:['codex']}),{removed:1,failed:0,revoked:0,trustLeft:2})
+ } finally {await worker.deactivate()}
+})
+
+test('failed Codex account reads back off exponentially and report an Orca-managed CODEX_HOME',async()=>{
+ assert.deepEqual([1,2,3,4,5,6,7].map(accountRetryDelay),[10000,20000,40000,80000,160000,300000,300000])
+ let reads=0
+ const readAccount=async()=>{reads++;throw Error('orcaManagedHome')}
+ const worker=await mountWorker({default:o=>start(o,async()=>[],undefined,readAccount),deactivate},{host:emptyHost()})
+ try {
+   const snapshot=await worker.request('budget.get')
+   assert.equal(snapshot.error,'orcaManagedHome')
+   assert.equal(snapshot.ready,true)
+   assert.equal(reads,1)
+ } finally {await worker.deactivate()}
 })

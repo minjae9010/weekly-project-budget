@@ -1,6 +1,9 @@
-import {assert,test} from 'orca/testing'
+import assert from 'node:assert/strict'
+import {test} from 'node:test'
+import {mkdtemp,realpath,readFile,rm,stat,writeFile} from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
-import {assignAntigravityUsage} from './antigravity.mjs'
+import {assignAntigravityUsage,readInvocations} from './antigravity.mjs'
 import {denialOutput} from './guard.mjs'
 
 test('Antigravity splits observed deltas by model pool and starts fresh after reset', () => {
@@ -28,4 +31,30 @@ test('Antigravity denies before model invocation and before tools with its event
     terminationBehavior:'terminate',injectSteps:[{errorMessage:{userMessage:'budget reached'}}],
   })
   assert.deepEqual(denialOutput('antigravity','PreToolUse','budget reached'),{decision:'deny',reason:'budget reached'})
+})
+
+test('Antigravity retains valid recent journal rows and defers trimming while a writer holds the lock', async()=>{
+  const root=await realpath(os.tmpdir())
+  const dir=await mkdtemp(path.join(root,'project-budget-journal-'))
+  try {
+    const file=path.join(dir,'antigravity-invocations.jsonl')
+    const now=Date.now()
+    const cutoff=now-8*24*60*60*1000
+    const old={id:'old',cwd:dir,at:cutoff-1}
+    const edge={id:'edge',cwd:dir,at:cutoff}
+    const recent={id:'recent',cwd:dir,at:now-1000}
+    const raw=[JSON.stringify(old),'null','bad',JSON.stringify(edge),JSON.stringify(recent),JSON.stringify(recent),''].join('\n')
+    await writeFile(file,raw)
+    await writeFile(file+'.lock','active writer')
+    assert.deepEqual(await readInvocations({file,now}),[edge,recent])
+    assert.equal(await readFile(file,'utf8'),raw)
+    await rm(file+'.lock')
+    assert.deepEqual(await readInvocations({file,now}),[edge,recent])
+    assert.equal(await readFile(file,'utf8'),[JSON.stringify(edge),JSON.stringify(recent),''].join('\n'))
+    if(process.platform!=='win32') assert.equal((await stat(file)).mode & 0o777,0o600)
+  } finally {
+    const target=await realpath(dir)
+    if(path.dirname(target)===root && path.basename(target).startsWith('project-budget-journal-'))
+      await rm(target,{recursive:true,force:true})
+  }
 })

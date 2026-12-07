@@ -1,24 +1,46 @@
 import path from 'node:path'
-import {readFile} from 'node:fs/promises'
-import {antigravityJournal, antigravityPool} from './guard.mjs'
+import {randomUUID} from 'node:crypto'
+import {lstat,readFile,rename,unlink,writeFile} from 'node:fs/promises'
+import {antigravityJournal, antigravityPool, withJournalLock} from './guard.mjs'
 
 const normalize = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value)
+const journalRetention = 8 * 24 * 60 * 60 * 1000
 
-export async function readInvocations() {
-  const raw = await readFile(antigravityJournal, 'utf8').catch(error => {
+export async function readInvocations({file=antigravityJournal,now=Date.now()}={}) {
+  const raw = await readFile(file, 'utf8').catch(error => {
     if (error.code === 'ENOENT') return ''
     throw error
   })
   const unique = new Map()
+  let expired = false
   for (const line of raw.split('\n')) {
     if (!line) continue
     try {
       const event = JSON.parse(line)
-      if (typeof event.id === 'string' && typeof event.cwd === 'string' &&
-          Number.isFinite(event.at) && !unique.has(event.id)) unique.set(event.id, event)
-    } catch { /* A concurrent hook may still be finishing the final line. */ }
+      if (typeof event?.id !== 'string' || typeof event.cwd !== 'string' || !Number.isFinite(event.at)) continue
+      if (event.at < now-journalRetention) expired = true
+      else if (!unique.has(event.id)) unique.set(event.id, event)
+    } catch { /* 이전 버전 훅이 마지막 줄을 쓰는 중일 수 있다. */ }
   }
-  return [...unique.values()]
+  const recent = [...unique.values()]
+  if (expired) await trimJournal(file,raw,recent).catch(()=>{})
+  return recent
+}
+
+async function trimJournal(file,raw,recent) {
+  return withJournalLock(file,async()=>{
+    if (!(await lstat(file)).isFile() || raw !== await readFile(file,'utf8')) return
+    const data=recent.map(event=>JSON.stringify(event)+'\n').join('')
+    const temp=file+'.'+randomUUID()+'.tmp'
+    try {
+      await writeFile(temp,data,{flag:'wx',mode:0o600})
+      // 잠금을 사용하지 않는 구버전 훅이 추가한 내용도 덮어쓰지 않는다.
+      if (!(await lstat(file)).isFile() || raw !== await readFile(file,'utf8')) return
+      await rename(temp,file)
+    } finally {
+      await unlink(temp).catch(()=>{})
+    }
+  })
 }
 
 // Apply the same precision to displayed usage and enforcement, including previously saved fractions.
