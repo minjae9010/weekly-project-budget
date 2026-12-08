@@ -1,17 +1,24 @@
 import {
   atom, read, set, env, on, plugin, Stack, Row, Select, Card, Text, Badge,
   Heading, Progress, KeyValue, Collapsible, Input, Button, Switch, Callout,
-  EmptyState, Spinner, Tabs, Tab, Separator, type PanelContext, type Tone,
+  EmptyState, Spinner, Tabs, Tab, Separator, RadioGroup, type PanelContext, type Tone,
 } from 'orca'
 import type {
-  AccountUsage, Agent, Budget, CodexHookReview, CodexPathInfo, HookReason, HookRemovalResult, HookStatus,
+  AccountUsage, Agent, Budget, CodexHookReview, HookReason, HookRemovalResult, HookStatus,
+  WindowBudget, WindowLimitRule,
 } from './protocol'
 import { copyFor, errorText, languageOf } from './strings'
 
 const data = atom<Budget | null>(null)
 const focused = atom(''), override = atom('')
 const provider = atom<Agent>('selectedAgent', 'codex', {persist: 'plugin'})
+const settingsOpen = atom('settingsOpen', false, {persist: 'plugin'})
+type AccountDisplayMode = 'used' | 'remaining'
+const accountDisplay = atom<AccountDisplayMode>('accountDisplayMode', 'used', {persist: 'plugin'})
 const shareDraft = atom<string | null>(null)
+type WindowDraftEntry = {enabled:boolean; limit:string}
+type WindowDraft = {custom:boolean; windows:Record<string,WindowDraftEntry>}
+const windowDraft = atom<WindowDraft | null>(null)
 const expanded = atom(false), busy = atom(false)
 type HookRegistration = {registered:number;failed:number;reason?:HookReason}
 const hookResult = atom<Partial<Record<Agent,HookRegistration>>>({})
@@ -25,24 +32,27 @@ type HookView = {
 }
 const hookStatus = atom<Partial<Record<Agent, HookView>>>({})
 const hookStates: readonly HookStatus['state'][] = ['missing', 'approval', 'ready', 'unknown']
-const hookReasons: readonly HookReason[] = ['codexMissing', 'codexPathInvalid', 'orcaManagedHome']
+const hookReasons: readonly HookReason[] = ['codexMissing', 'orcaManagedHome']
 // 훅 제거는 두 번 눌러야 실행됩니다. 확인 중인 범위(에이전트 하나 또는 전체)를 기억합니다.
 const removeConfirm = atom<Agent | 'all' | null>(null)
 const removal = atom<{scope: Agent | 'all'; result: HookRemovalResult} | null>(null)
-const codexPathInfo = atom<CodexPathInfo | null>(null)
-const codexPathDraft = atom<string | null>(null)
-type PathNotice = {success: 'codexPathSaved' | 'codexPathCleared'} | {error: string}
-const codexPathNotice = atom<PathNotice | null>(null)
 const hookRequests: Record<Agent, number> = {codex: 0, claude: 0, antigravity: 0}
 let panelSignal: AbortSignal | undefined
-type Notice = { success: 'saved' | 'on' | 'off' } | { error: string }
+type Notice = { success: 'saved' | 'on' | 'off' | 'windowLimitsSaved' | 'windowLimitsReset' } | { error: string }
 const notice = atom<Notice | null>(null)
 const providers = [
   {value: 'codex', label: 'Codex'}, {value: 'claude', label: 'Claude Code'},
   {value: 'antigravity', label: 'Antigravity'},
 ] as const
+function visibleProvidersOf(d: Budget | null) {
+  if (!d?.connectedAgents) return providers
+  return providers.filter(option => d.connectedAgents!.includes(option.value))
+}
 const selectedAgent = (): Agent => {
   const id = read(provider)
+  const visible = visibleProvidersOf(read(data))
+  if (visible.some(option => option.value === id)) return id
+  if (visible.length) return visible[0].value
   return providers.some(option => option.value === id) ? id : 'codex'
 }
 
@@ -50,16 +60,27 @@ function selectedProject() {
   const projects = read(data)?.projects
   return projects?.find(p => p.id === read(override)) || projects?.find(p => p.id === read(focused))
 }
-function clearEdits() {
+function clearProjectEdits() {
   set(shareDraft, null)
+  set(windowDraft, null)
   set(expanded, false)
   set(notice, null)
-  set(removeConfirm, null)
-  set(removal, null)
-  set(codexPathDraft, null)
-  set(codexPathNotice, null)
 }
 const errorMessage = (e: unknown) => e instanceof Error ? e.message : String(e)
+
+function applyBudgetUpdate(update: Budget) {
+  const previousAgent = selectedAgent()
+  set(data, update)
+  const visible = visibleProvidersOf(update)
+  if (visible.length && !visible.some(option => option.value === read(provider))) {
+    const next = visible[0].value
+    set(provider, next)
+    if (next !== previousAgent) {
+      clearProjectEdits()
+      if (!read(settingsOpen)) void loadHookStatus(next)
+    }
+  }
+}
 
 export function setup(ctx: PanelContext) {
   panelSignal = ctx.signal
@@ -71,7 +92,7 @@ export function setup(ctx: PanelContext) {
       if (current !== revision || ctx.signal.aborted || (id || '') === read(focused)) return
       set(focused, id || '')
       set(override, '')
-      clearEdits()
+      clearProjectEdits()
     } catch (e) {
       if (current === revision && !ctx.signal.aborted) set(notice, {error: errorMessage(e)})
     }
@@ -79,12 +100,12 @@ export function setup(ctx: PanelContext) {
   ctx.subscriptions.push(on('workspace.changed', syncFocus))
   ctx.subscriptions.push(plugin.on('budget.changed', update => {
     receivedUpdate = true
-    set(data, update)
+    applyBudgetUpdate(update)
   }))
   void syncFocus()
-  void loadHookStatus(selectedAgent())
+  if (!read(settingsOpen)) void loadHookStatus(selectedAgent())
   void plugin.request('budget.get').then(update => {
-    if (!receivedUpdate && !ctx.signal.aborted) set(data, update)
+    if (!receivedUpdate && !ctx.signal.aborted) applyBudgetUpdate(update)
   }).catch(e => { if (!ctx.signal.aborted) set(notice, {error: errorMessage(e)}) })
 }
 
@@ -95,9 +116,10 @@ async function act(run: () => Promise<Budget>, success: Extract<Notice, {success
   const project = selectedProject()?.id, agent = selectedAgent()
   const sameView = () => project === selectedProject()?.id && agent === selectedAgent()
   try {
-    set(data, await run())
+    applyBudgetUpdate(await run())
     if (sameView()) {
       if (success === 'saved') set(shareDraft, null)
+      if (success === 'windowLimitsSaved' || success === 'windowLimitsReset') set(windowDraft, null)
       set(notice, {success})
     }
   } catch (e) {
@@ -217,57 +239,53 @@ async function removeNativeHooks(scope: Agent | 'all') {
   finally { set(busy, false) }
 }
 
-async function loadCodexPath() {
-  try { set(codexPathInfo, await plugin.request('budget.codexPath', {})) }
-  catch { set(codexPathInfo, null) }
-}
-
-/** 빈 값(null)은 저장된 경로를 지우고 환경 변수나 PATH를 다시 사용합니다. */
-async function saveCodexPath(path: string | null) {
-  if (read(busy)) return
-  set(busy, true)
-  set(codexPathNotice, null)
-  try {
-    set(codexPathInfo, await plugin.request('budget.codexPath', {path}))
-    set(codexPathDraft, null)
-    set(codexPathNotice, {success: path ? 'codexPathSaved' : 'codexPathCleared'})
-  } catch (e) {
-    set(codexPathNotice, {error: errorMessage(e)})
-  }
-  try { await loadHookStatus('codex') }
-  finally { set(busy, false) }
-}
-
 function resetLabel(reset: number, locale: string) {
   return new Date(reset).toLocaleString(locale, {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'})
 }
 
-/** Codex reports one weekly figure; Claude and Antigravity come from Orca. One shape for all three. */
+function windowLabel(window: {minutes: number; group: string | null}, t: ReturnType<typeof copyFor>) {
+  const duration = window.minutes === 10080 ? t.weeklyQuota : window.minutes === 300 ? t.sessionQuota : t.otherQuota
+  return window.group ? window.group + ' · ' + duration : duration
+}
+
+function parsePercentInput(raw: string | null | undefined) {
+  const match = raw?.trim().match(/^(\d{1,3})\s*[%％]?$/)
+  const value = match ? Number(match[1]) : NaN
+  return value >= 1 && value <= 100 ? value : NaN
+}
+
+/** Codex는 5시간·주간 등 다중 창이 있으면 이를 표시하고, 없으면 단일 주간 수치로 폴백합니다. */
 function accountUsageFor(agent: Agent, d: Budget | null): AccountUsage | undefined {
   if (agent !== 'codex') return d?.accountUsage?.[agent]
+  if (d?.accountUsage?.codex?.state === 'ok' && d.accountUsage.codex.windows.length) return d.accountUsage.codex
   if (!d?.ready) return {state: 'pending', windows: []}
   return d.account == null ? {state: 'pending', windows: []}
     : {state: 'ok', windows: [{percent: d.account, minutes: 10080, reset: d.reset || null, group: null}]}
 }
 
-function AccountCard({usage, locale, percent}: {
+function AccountCard({usage, locale, percent, mode}: {
   usage?: AccountUsage
   locale: string
   percent: (value: number) => string
+  mode: AccountDisplayMode
 }) {
   const t = copyFor(locale)
+  const showRemaining = mode === 'remaining'
   return <Card title={t.account}><Stack gap="md">
     {usage?.state === 'ok' && usage.windows.length ? usage.windows.map((window, index) => {
-      const duration = window.minutes === 10080 ? t.weeklyQuota : window.minutes === 300 ? t.sessionQuota : t.otherQuota
-      const label = window.group ? window.group + ' · ' + duration : duration
+      const label = windowLabel(window, t)
+      const remaining = Math.max(0, 100 - window.percent)
+      const primaryValue = showRemaining ? remaining : window.percent
+      const secondaryLabel = showRemaining ? t.usedQuota : t.remainingQuota
+      const secondaryValue = showRemaining ? window.percent : remaining
       return <Stack key={index} gap="xs">
         <Row justify="between" gap="sm">
           <Text size="sm" weight="medium" truncate>{label}</Text>
-          <Text size="sm" weight="semibold">{percent(window.percent)}</Text>
+          <Text size="sm" weight="semibold">{percent(primaryValue)}</Text>
         </Row>
-        <Progress label={label} labelHidden value={window.percent}/>
+        <Progress label={label} labelHidden value={primaryValue}/>
         <Text size="xs" muted>
-          {t.remainingQuota} {percent(Math.max(0, 100 - window.percent))}
+          {secondaryLabel} {percent(secondaryValue)}
           {window.reset ? ' · ' + t.reset + ' ' + resetLabel(window.reset, locale) : ''}
         </Text>
       </Stack>
@@ -278,21 +296,34 @@ function AccountCard({usage, locale, percent}: {
 export default function Panel() {
   const locale = env.locale || 'en', t = copyFor(locale)
   const percent = (n: number) => (n / 100).toLocaleString(locale, {style: 'percent', maximumFractionDigits: 2})
-  const d = read(data), p = selectedProject(), agent = selectedAgent()
+  const d = read(data), p = selectedProject(), visibleProviders = visibleProvidersOf(d), agent = selectedAgent()
+  const tab = read(settingsOpen) ? 'settings' : visibleProviders.length ? agent : 'overview'
   const codex = agent === 'codex', claude = agent === 'claude', antigravity = agent === 'antigravity'
   const accountUsage = accountUsageFor(agent, d)
   const projectQuota = antigravity ? p?.antigravity : undefined
   const usage = claude ? p?.agents?.claude : undefined
-  const cap = codex ? p?.limit ?? 20 : projectQuota?.limit ?? usage?.limit ?? 20
-  const used = codex ? p?.used : antigravity ? projectQuota?.used : usage?.used
-  const reset = codex ? d?.reset : claude ? usage?.reset : projectQuota?.reset
-  const measured = !!d?.ready && used != null && (!codex || d.account != null)
+  const projectWindows: WindowBudget[] = p?.windows?.[agent] ?? []
+  const savedCustom = p?.customLimits?.[agent] === true
+  // 세부 한도 설정이 켜져 있거나 비주간 한도가 차단 중이면 가장 긴급한 활성 제한 창을 대표 지표로 표시합니다.
+  const activeEnforcedWindows = projectWindows.filter(w => w.enabled)
+  const featuredWindow = (savedCustom || projectWindows.some(w => w.blocked))
+    ? [...activeEnforcedWindows].sort((a, b) =>
+        Number(b.blocked) - Number(a.blocked) ||
+        ((b.used ?? -1) / b.limit) - ((a.used ?? -1) / a.limit) ||
+        a.minutes - b.minutes)[0]
+    : undefined
+  const baseCap = codex ? p?.limit ?? 20 : projectQuota?.limit ?? usage?.limit ?? 20
+  const cap = featuredWindow ? featuredWindow.limit : baseCap
+  const used = featuredWindow ? featuredWindow.used : (codex ? p?.used : antigravity ? projectQuota?.used : usage?.used)
+  const reset = featuredWindow ? featuredWindow.reset : (codex ? d?.reset : claude ? usage?.reset : projectQuota?.reset)
+  const measured = !!d?.ready && used != null && (featuredWindow != null || !codex || d.account != null)
   const enabled = d?.enabledAgents[agent] ?? false
   const agentName = providers.find(item => item.value === agent)!.label
   const weeklyShare = measured ? used : null
-  const over = weeklyShare !== null && weeklyShare >= cap
+  const anyWindowOver = projectWindows.some(w => w.enabled && w.used !== null && w.used >= w.limit)
+  const over = anyWindowOver || (weeklyShare !== null && weeklyShare >= cap)
   const awaitingAllocation = antigravity && !!d?.ready && !measured &&
-    accountUsage?.state === 'ok' && accountUsage.windows.some(w => w.minutes === 10080 && (w.reset ?? 0) > Date.now())
+    accountUsage?.state === 'ok' && accountUsage.windows.some(w => (w.reset ?? 0) > Date.now())
   const allProjectsShare = claude && weeklyShare !== null && d
     ? d.projects.reduce((sum, project) => sum + (project.agents?.claude?.used ?? 0), 0)
     : null
@@ -301,21 +332,38 @@ export default function Panel() {
     : !enabled ? [t.paused, 'neutral'] : [t.within, 'success']
   const basis = codex ? t.estimated : antigravity ? t.antigravityEstimate : t.claudeEstimate
   const share = read(shareDraft)
-  const match = share?.trim().match(/^(\d{1,3})\s*[%％]?$/)
-  const sharePercent = match ? Number(match[1]) : NaN
-  const validShare = sharePercent >= 1 && sharePercent <= 100
+  const sharePercent = parsePercentInput(share)
+  const validShare = !Number.isNaN(sharePercent)
+  const draft = read(windowDraft)
+  const customEnabled = draft ? draft.custom : savedCustom
+  const currentWindowDraft = (win: WindowBudget): WindowDraftEntry =>
+    draft?.windows[win.key] ?? {enabled: win.enabled, limit: String(win.limit)}
+  const parsedWindowRules: Record<string, WindowLimitRule> = {}
+  let windowRulesValid = true
+  for (const win of projectWindows) {
+    const entry = currentWindowDraft(win)
+    const parsed = parsePercentInput(entry.limit)
+    if (entry.enabled && Number.isNaN(parsed)) windowRulesValid = false
+    parsedWindowRules[win.key] = {enabled: entry.enabled, limit: Number.isNaN(parsed) ? win.limit : parsed}
+  }
+  const windowRulesChanged = draft !== null && (
+    draft.custom !== savedCustom ||
+    projectWindows.some(win => {
+      const next = parsedWindowRules[win.key]
+      return next.enabled !== win.enabled || next.limit !== win.limit
+    })
+  )
   const working = read(busy), feedback = read(notice)
+  const displayMode: AccountDisplayMode = read(accountDisplay) === 'remaining' ? 'remaining' : 'used'
   const registration = read(hookResult)[agent]
   const review = read(codexReview), approval = read(codexApproval)
   const hooks = read(hookStatus)[agent]
   const confirming = read(removeConfirm), removed = read(removal)
-  const pathInfo = read(codexPathInfo), pathDraft = read(codexPathDraft), pathNotice = read(codexPathNotice)
-  const pathValue = pathDraft ?? pathInfo?.path ?? ''
   const errors = [!d?.ready || codex ? d?.error : '', usage?.error].filter((e): e is string => !!e)
 
   const projectCard = p && d ? <Card><Stack gap="sm">
     <Row justify="between" align="center" gap="sm">
-      <Text weight="semibold">{t.weekly}</Text>
+      <Text weight="semibold">{featuredWindow ? windowLabel(featuredWindow, t) : t.weekly}</Text>
       <Badge tone={tone}>{status}</Badge>
     </Row>
     <Row gap="xs" align="end">
@@ -334,6 +382,20 @@ export default function Panel() {
       ...(claude ? [{label: t.allProjects, value: allProjectsShare === null ? '—' : percent(allProjectsShare)}] : []),
       ...(reset ? [{label: t.reset, value: resetLabel(reset, locale)}] : []),
     ]}/>
+    {projectWindows.length > 1 || savedCustom ? <Stack gap="xs">
+      <Separator/>
+      <Text size="xs" weight="semibold" muted>{t.projectWindowsTitle}</Text>
+      {projectWindows.map(win => {
+        const winOver = win.enabled && win.used !== null && win.used >= win.limit
+        return <Row key={win.key} justify="between" align="center" gap="sm">
+          <Text size="xs" truncate>{windowLabel(win, t)}</Text>
+          <Text size="xs" tone={winOver ? (enabled ? 'danger' : 'warning') : undefined} muted={!win.enabled}>
+            {win.used === null ? '—' : percent(win.used)}
+            {win.enabled ? ' / ' + percent(win.limit) : ' · ' + t.windowLimitOff}
+          </Text>
+        </Row>
+      })}
+    </Stack> : null}
     <Separator/>
     <Switch label={t.enforce.replace('{agent}', agentName)} checked={enabled} disabled={!d || working}
       onChange={value => act(() => plugin.request('budget.toggle', {agent, value}), value ? 'on' : 'off')}/>
@@ -425,22 +487,6 @@ export default function Panel() {
       </Stack></Callout>
     : null
 
-  const codexPathUi = <Stack gap="xs">
-    <Input label={t.codexPath} value={pathValue} disabled={working}
-      onChange={value => { set(codexPathDraft, value); set(codexPathNotice, null) }}/>
-    <Text size="xs" muted>{t.codexPathHelp}</Text>
-    {pathInfo?.resolved ? <Text size="xs" muted>{t.codexPathResolved.replace('{path}', pathInfo.resolved)}</Text>
-      : pathInfo?.error ? <Text size="xs" tone="warning">{errorText(pathInfo.error, t)}</Text> : null}
-    <Row gap="sm">
-      <Button size="sm" variant="outline" disabled={working || !pathValue.trim() || pathValue.trim() === (pathInfo?.path ?? '')}
-        onPress={() => saveCodexPath(pathValue.trim())}>{t.codexPathSave}</Button>
-      <Button size="sm" variant="ghost" disabled={working || !pathInfo?.path}
-        onPress={() => saveCodexPath(null)}>{t.codexPathClear}</Button>
-    </Row>
-    {pathNotice ? ('success' in pathNotice ? <Text size="xs" tone="success">{t[pathNotice.success]}</Text>
-      : <Text size="xs" tone="danger">{errorText(pathNotice.error, t)}</Text>) : null}
-  </Stack>
-
   // 플러그인을 지우기 전에 모든 에이전트의 훅을 한 번에 정리할 수 있게 합니다.
   const removeAllUi = <Stack gap="xs">
     <Text size="sm" weight="semibold">{t.nativeHooks}</Text>
@@ -453,7 +499,72 @@ export default function Panel() {
     {removed?.scope === 'all' ? removalFeedback(removed.result) : null}
   </Stack>
 
+  function ensureWindowDraft(custom: boolean): WindowDraft {
+    if (draft) return {...draft, custom, windows: {...draft.windows}}
+    return {
+      custom,
+      windows: Object.fromEntries(projectWindows.map(win => [win.key, {enabled: win.enabled, limit: String(win.limit)}])),
+    }
+  }
+
+  const windowLimitsUi = p && (projectWindows.length > 0 || savedCustom) ? <Stack gap="sm">
+    <Separator/>
+    <Switch label={t.customWindowLimits} checked={customEnabled} disabled={working} onChange={value => {
+      set(notice, null)
+      if (!value) {
+        if (savedCustom) {
+          void act(() => plugin.request('budget.windowLimits', {id: p.id, agent, custom: false}), 'windowLimitsReset')
+        } else {
+          set(windowDraft, null)
+        }
+      } else {
+        set(windowDraft, ensureWindowDraft(true))
+      }
+    }}/>
+    <Text size="xs" muted>{t.customWindowLimitsHelp}</Text>
+    {customEnabled ? <Stack gap="sm">
+      {projectWindows.map(win => {
+        const entry = currentWindowDraft(win)
+        const label = windowLabel(win, t)
+        const invalidEntry = entry.enabled && Number.isNaN(parsePercentInput(entry.limit))
+        return <Stack key={win.key} gap="xs">
+          <Switch label={label} checked={entry.enabled} disabled={working} onChange={value => {
+            const next = ensureWindowDraft(true)
+            next.windows[win.key] = {...entry, enabled: value}
+            set(windowDraft, next)
+            set(notice, null)
+          }}/>
+          {entry.enabled ? <Input label={label + ' (%)'} value={entry.limit} disabled={working}
+            invalid={invalidEntry} onChange={value => {
+              const next = ensureWindowDraft(true)
+              next.windows[win.key] = {...entry, limit: value}
+              set(windowDraft, next)
+              set(notice, null)
+            }}/> : null}
+          {invalidEntry ? <Text size="xs" tone="danger">{t.invalidLimit}</Text> : null}
+        </Stack>
+      })}
+      <Button size="sm" variant="outline" disabled={working || !windowRulesValid || !windowRulesChanged}
+        onPress={() => act(() => plugin.request('budget.windowLimits', {
+          id: p.id, agent, custom: true, windows: parsedWindowRules,
+        }), 'windowLimitsSaved')}>{t.saveWindowLimits}</Button>
+    </Stack> : null}
+  </Stack> : null
+
+  const accountDisplayUi = <Stack gap="xs">
+    <RadioGroup label={t.accountDisplayMode} value={displayMode} orientation="horizontal"
+      options={[
+        {value: 'used', label: t.accountDisplayUsed},
+        {value: 'remaining', label: t.accountDisplayRemaining},
+      ]}
+      onChange={value => set(accountDisplay, value === 'remaining' ? 'remaining' : 'used')}/>
+    <Text size="xs" muted>{t.accountDisplayHelp}</Text>
+  </Stack>
+
   const body = <Stack gap="md">
+    {d?.projects.length ? <Select label={t.project} value={p?.id || ''} placeholder={t.choose}
+      options={d.projects.map(item => ({value: item.id, label: item.name}))}
+      onChange={id => { set(override, id); clearProjectEdits() }}/> : null}
     {hookBanner}
     {removed && removed.scope === agent ? removalFeedback(removed.result) : null}
     {errors.map(error => <Callout key={error} icon="warning" tone="warning">{errorText(error, t)}</Callout>)}
@@ -462,42 +573,50 @@ export default function Panel() {
     {projectCard}
     {!p && d ? <Switch label={t.enforce.replace('{agent}', agentName)} checked={enabled} disabled={working}
       onChange={value => act(() => plugin.request('budget.toggle', {agent, value}), value ? 'on' : 'off')}/> : null}
-    <AccountCard usage={accountUsage} locale={locale} percent={percent}/>
-    {d ? <Collapsible title={t.settings} open={read(expanded)}
-      onChange={value => {
-        set(expanded, value)
-        if (value && selectedAgent() === 'codex') void loadCodexPath()
-      }}>
+    <AccountCard usage={accountUsage} locale={locale} percent={percent} mode={displayMode}/>
+    {p ? <Collapsible title={t.budgetSettings} open={read(expanded)} onChange={value => set(expanded, value)}>
       <Stack gap="md">
-        {p ? <Stack gap="xs"><Input label={t.limit} value={share ?? String(cap)} disabled={working}
+        <Stack gap="xs"><Input label={t.limit} value={share ?? String(baseCap)} disabled={working}
           invalid={share !== null && !validShare} onChange={v => { set(shareDraft, v); set(notice, null) }}/>
+          <Text size="xs" muted>{t.defaultLimitHelp}</Text>
           {share !== null && !validShare ? <Text size="xs" tone="danger">{t.invalidLimit}</Text> : null}
-          <Button size="sm" variant="outline" disabled={working || !validShare || sharePercent === cap}
+          <Button size="sm" variant="outline" disabled={working || !validShare || sharePercent === baseCap}
             onPress={() => act(() => plugin.request('budget.limit', {id: p.id, agent, limit: sharePercent}), 'saved')}>{t.save}</Button>
           {!enabled ? <Text size="xs" tone="warning">{t.savePaused}</Text> : null}
-        </Stack> : null}
-        {codex ? <Separator/> : null}
-        {codex ? codexPathUi : null}
-        <Separator/>
-        {removeAllUi}
+        </Stack>
+        {windowLimitsUi}
       </Stack>
     </Collapsible> : null}
     {feedback ? ('success' in feedback ? <Text size="sm" tone="success">{t[feedback.success]}</Text> :
       <Callout icon="error" tone="danger">{errorText(feedback.error, t)}</Callout>) : null}
   </Stack>
 
-  return <Stack gap="md">
-    {d?.projects.length ? <Select label={t.project} value={p?.id || ''} placeholder={t.choose}
-      options={d.projects.map(item => ({value: item.id, label: item.name}))}
-      onChange={id => { set(override, id); clearEdits() }}/> : null}
-    <Tabs label={t.agent} value={agent} onChange={value => {
-      set(provider, value as Agent)
-      clearEdits()
-      void loadHookStatus(value as Agent)
-    }}>
-      {providers.map(option => <Tab key={option.value} value={option.value} label={option.label}>
-        {option.value === agent ? body : null}
-      </Tab>)}
-    </Tabs>
-  </Stack>
+  return <Tabs label={t.navigation} value={tab} onChange={value => {
+    set(removeConfirm, null)
+    if (value === 'settings') {
+      set(settingsOpen, true)
+      return
+    }
+    set(settingsOpen, false)
+    const option = visibleProviders.find(option => option.value === value)
+    if (option) {
+      if (option.value !== agent) clearProjectEdits()
+      set(provider, option.value)
+      void loadHookStatus(option.value)
+    }
+  }}>
+    {visibleProviders.map(option => <Tab key={option.value} value={option.value} label={option.label}>
+      {option.value === tab ? body : null}
+    </Tab>)}
+    {!visibleProviders.length ? <Tab value="overview" label={t.overview}>
+      {tab === 'overview' ? <EmptyState icon="plug" title={t.noConnectedAgents} description={t.noConnectedAgentsDetail}/> : null}
+    </Tab> : null}
+    <Tab value="settings" label={t.settings}>
+      {tab === 'settings' ? <Stack gap="md">
+        {accountDisplayUi}
+        <Separator/>
+        {removeAllUi}
+      </Stack> : null}
+    </Tab>
+  </Tabs>
 }

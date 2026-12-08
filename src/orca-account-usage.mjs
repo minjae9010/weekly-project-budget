@@ -6,37 +6,65 @@ import path from 'node:path'
 
 const pendingMessage = 'Claude usage updates the next time Claude runs.'
 
+function parseProviderUsage(account, provider, now) {
+  if (account?.status !== 'ok') {
+    return {state: account?.error === pendingMessage || !account || !account.error ? 'pending' : 'unavailable', windows: []}
+  }
+
+  function parseWindow(value, group = null) {
+    const percent = value?.usedPercent
+    const minutes = value?.windowMinutes
+    const reset = value?.resetsAt
+    if (!Number.isFinite(percent) || percent < 0 || percent > 100 ||
+        !Number.isFinite(minutes) || minutes <= 0 ||
+        (Number.isFinite(reset) && reset > 0 && reset <= now)) return null
+    return {percent, minutes, reset: Number.isSafeInteger(reset) && reset > now ? reset : null, group}
+  }
+
+  const windows = []
+  const buckets = Array.isArray(account.buckets) ? account.buckets : []
+  for (const bucket of buckets) {
+    const group = typeof bucket?.group === 'string' ? bucket.group.trim().slice(0, 80) || null : null
+    const window = parseWindow(bucket, group)
+    if (window) windows.push(window)
+  }
+  for (const period of [account.session, account.weekly]) {
+    const window = parseWindow(period)
+    if (window && !windows.some(w => w.minutes === window.minutes && (provider!=='claude' || !w.group))) windows.push(window)
+  }
+  return {state: windows.length ? 'ok' : 'pending', windows,
+    ...(Number.isFinite(account.updatedAt) ? {observedAt:account.updatedAt} : {})}
+}
+
 export function accountUsageFrom(rateLimits, now = Date.now()) {
-  return Object.fromEntries(['claude', 'antigravity'].map(provider => {
-    const account = rateLimits?.[provider]
-    if (account?.status !== 'ok') {
-      return [provider, {state: account?.error === pendingMessage || !account || !account.error ? 'pending' : 'unavailable', windows: []}]
-    }
+  return Object.fromEntries(['claude', 'antigravity'].map(provider => [
+    provider, parseProviderUsage(rateLimits?.[provider], provider, now),
+  ]))
+}
 
-    function parseWindow(value, group = null) {
-      const percent = value?.usedPercent
-      const minutes = value?.windowMinutes
-      const reset = value?.resetsAt
-      if (!Number.isFinite(percent) || percent < 0 || percent > 100 ||
-          !Number.isFinite(minutes) || minutes < 0 ||
-          (Number.isFinite(reset) && reset > 0 && reset <= now)) return null
-      return {percent, minutes, reset: Number.isSafeInteger(reset) && reset > now ? reset : null, group}
-    }
+// Orca accounts.list 결과에서 현재 연동된 에이전트 목록을 판별합니다.
+export function connectedAgentsFrom(result) {
+  const rateLimits = result?.rateLimits
+  const connected = []
+  const codexConnected = result?.codex?.systemDefault?.hasAuth === true ||
+    (Array.isArray(result?.codex?.accounts) && result.codex.accounts.length > 0) ||
+    rateLimits?.codex?.status === 'ok'
+  if (codexConnected) connected.push('codex')
 
-    const windows = []
-    const buckets = Array.isArray(account.buckets) ? account.buckets : []
-    for (const bucket of buckets) {
-      const group = typeof bucket?.group === 'string' ? bucket.group.trim().slice(0, 80) || null : null
-      const window = parseWindow(bucket, group)
-      if (window) windows.push(window)
-    }
-    for (const period of [account.session, account.weekly]) {
-      const window = parseWindow(period)
-      if (window && !windows.some(w => w.minutes === window.minutes && (provider!=='claude' || !w.group))) windows.push(window)
-    }
-    return [provider, {state: windows.length ? 'ok' : 'pending', windows,
-      ...(Number.isFinite(account.updatedAt) ? {observedAt:account.updatedAt} : {})}]
-  }))
+  const claudeRate = rateLimits?.claude
+  const claudeConnected = (Array.isArray(result?.claude?.accounts) && result.claude.accounts.length > 0) ||
+    claudeRate?.status === 'ok' ||
+    Boolean(claudeRate?.usageMetadata?.credentialSource) ||
+    claudeRate?.error === pendingMessage
+  if (claudeConnected) connected.push('claude')
+
+  const antigravityConnected = (Array.isArray(result?.antigravity?.accounts) && result.antigravity.accounts.length > 0) ||
+    Boolean(result?.antigravity?.currentAccount) ||
+    (Array.isArray(rateLimits?.antigravityAccounts) && rateLimits.antigravityAccounts.length > 0) ||
+    rateLimits?.antigravity?.status === 'ok'
+  if (antigravityConnected) connected.push('antigravity')
+
+  return connected
 }
 
 export function profilePath() {
@@ -97,7 +125,11 @@ export async function readOrcaAccountUsage() {
           if (response.id !== id) continue
           if (!response.ok || !response.result?.rateLimits ||
               (response._meta?.runtimeId && response._meta.runtimeId !== metadata.runtimeId)) return fail()
-          resolve(accountUsageFrom(response.result.rateLimits))
+          resolve({
+            ...accountUsageFrom(response.result.rateLimits),
+            codex: parseProviderUsage(response.result.rateLimits?.codex, 'codex', Date.now()),
+            connected: connectedAgentsFrom(response.result),
+          })
           socket.destroy()
           return
         } catch {

@@ -2,9 +2,37 @@
   "manifestVersion": 2,
   "id": "weekly-project-budget",
   "name": "Project Budget",
-  "version": "0.8.8",
+  "version": "0.9.0",
   "license": "MIT",
-  "description": "Weekly project budgets and launch limits for Codex, Claude Code, and Antigravity.",
+  "description": "Set weekly per-project quota budgets and automatic enforcement limits for Codex, Claude Code, and Antigravity. Track each local project's estimated share alongside account usage and stop launches, prompts, and tool calls at the limit.",
+  "author": {
+    "name": "minjae9010",
+    "url": "https://github.com/minjae9010"
+  },
+  "repository": "https://github.com/minjae9010/weekly-project-budget",
+  "homepage": "https://github.com/minjae9010/weekly-project-budget",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Project Budget overview showing per-project weekly AI quota tracking for Codex and Antigravity in Orca's sidebar."
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-overview.png",
+      "alt": "Side-by-side panels comparing a project within its weekly budget against one at its 20% limit, plus the Orca status bar.",
+      "caption": "Track each project's weekly share separately from account usage, with status bar visibility and blocking at the limit."
+    },
+    {
+      "path": "assets/screenshot-agents.png",
+      "alt": "Three Project Budget panels showing dedicated Codex, Claude Code, and Antigravity tabs with quota windows and resets.",
+      "caption": "Dedicated tabs for Codex, Claude Code, and Antigravity with independent shares, quota windows, and limit switches."
+    },
+    {
+      "path": "assets/screenshot-hooks.png",
+      "alt": "Three-step native hook workflow: registering hooks in user settings, reviewing and approving Codex hooks, and connected status.",
+      "caption": "Guided in-panel setup for optional native chat hooks, with transparent Codex approval and one-click removal."
+    }
+  ],
   "engines": {
     "orca": ">=1.4.281"
   },
@@ -26,11 +54,20 @@
         "ui": "components"
       }
     ],
+    "commands": [
+      {
+        "id": "budget.open",
+        "title": "Open Project Budget",
+        "when": "workspace"
+      }
+    ],
     "statusBarItems": [
       {
         "id": "budget",
         "text": "Weekly budget",
-        "icon": "bar-chart-3"
+        "icon": "bar-chart-3",
+        "tooltip": "Open Project Budget",
+        "command": "budget.open"
       }
     ]
   },

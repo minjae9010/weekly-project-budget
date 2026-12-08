@@ -230,25 +230,15 @@ test('hook status passes the settings file, installation and Codex executable pr
  } finally {await worker.deactivate()}
 })
 
-test('the Codex executable path is validated, stored, used for account reads and cleared',async()=>{
+test('Codex account reads no longer receive the saved manual executable path',async()=>{
  const host=emptyHost({codexPath:'/abs/saved/codex'})
- const configured=[]
- const readAccount=async options=>{configured.push(options?.configured);throw Error('codexMissing')}
- const resolve=async({configured})=>{if(configured) return configured;throw Error('codexMissing')}
- const validate=async value=>{if(!value.startsWith('/abs/')) throw Error('relative');return value}
- const worker=await mountWorker({default:o=>start(o,async()=>[],undefined,readAccount,null,null,undefined,async()=>[],
-   {review:async()=>({profiles:[],failed:0})},undefined,undefined,undefined,resolve,validate),deactivate},{host})
+ const reads=[]
+ const readAccount=async (...args)=>{reads.push(args);throw Error('codexMissing')}
+ const worker=await mountWorker({default:o=>start(o,async()=>[],undefined,readAccount),deactivate},{host})
  try {
    const snapshot=await worker.request('budget.get')
    assert.equal(snapshot.error,'codexMissing')
-   assert.equal(configured[0],'/abs/saved/codex')
-   assert.deepEqual(await worker.request('budget.codexPath',{}),{path:'/abs/saved/codex',resolved:'/abs/saved/codex'})
-   await assert.rejects(()=>worker.request('budget.codexPath',{path:'relative/codex'}),/codexPathInvalid/)
-   assert.equal(host.data().storage.codexPath,'/abs/saved/codex')
-   assert.deepEqual(await worker.request('budget.codexPath',{path:'  /abs/new/codex  '}),{path:'/abs/new/codex',resolved:'/abs/new/codex'})
-   assert.equal(host.data().storage.codexPath,'/abs/new/codex')
-   assert.deepEqual(await worker.request('budget.codexPath',{path:''}),{path:null,resolved:null,error:'codexMissing'})
-   assert.equal(host.data().storage.codexPath,null)
+   assert.deepEqual(reads,[[]])
  } finally {await worker.deactivate()}
 })
 
@@ -271,5 +261,85 @@ test('failed Codex account reads back off exponentially and report an Orca-manag
    assert.equal(snapshot.error,'orcaManagedHome')
    assert.equal(snapshot.ready,true)
    assert.equal(reads,1)
+ } finally {await worker.deactivate()}
+})
+
+test('reports only connected agents from Orca accounts.list and enforces per-window limits when customized',async()=>{
+ const cwd=path.resolve('fixture'), now=Date.now()
+ const reset5h=now+3600000, resetWeek=now+86400000
+ const host=mockHost({storage:{language:'en'},results:{
+   'workspace.list':{truncated:false,workspaces:[{id:'w',kind:'worktree',branch:'main',name:'Work',project:'Work',projectId:'p',hostId:'local',path:cwd}]},
+ }})
+ const orcaUsage=async()=>({
+   connected:['claude'],
+   claude:{state:'ok',observedAt:now,windows:[
+     {percent:40,minutes:300,reset:reset5h,group:null},
+     {percent:10,minutes:10080,reset:resetWeek,group:null},
+   ]},
+   antigravity:{state:'unavailable',windows:[]},
+ })
+ const scanTokens=async(_agent,_spaces,window)=>({
+   used:{p:window.minutes===300 ? 75 : 50}, total:100, reset:window.reset,
+ })
+ let policy
+ const worker=await mountWorker({default:o=>start(o,async()=>[],async value=>{policy={...value,updated:now}},
+   null,scanTokens,orcaUsage),deactivate},{host})
+ try {
+   const initial=await worker.request('budget.get')
+   assert.deepEqual(initial.connectedAgents,['claude'])
+   // 기본 모드에서는 주간 한도(5% / 20%)만 적용되므로 5시간 한도(30% / 20%)가 넘어도 차단하지 않습니다.
+   assert.equal(initial.projects[0].agents.claude.blocked,false)
+   const claudeWindows=initial.projects[0].windows.claude
+   assert.equal(claudeWindows.length,2)
+   assert.equal(claudeWindows[0].key,'5h')
+   assert.equal(claudeWindows[0].enabled,false)
+   assert.equal(claudeWindows[0].used,30)
+   assert.equal(claudeWindows[1].key,'weekly')
+   assert.equal(claudeWindows[1].enabled,true)
+   assert.equal(claudeWindows[1].used,5)
+   assert.equal(reasonFor(policy,cwd,{ORCA_TERMINAL_HANDLE:'t'},now,'claude'),undefined)
+
+   // 세부 한도 설정으로 5시간 한도(25%)를 켜면 즉시 차단되며, 5시간 리셋 시각이 지나면 해제됩니다.
+   const custom=await worker.request('budget.windowLimits',{
+     id:'p',agent:'claude',custom:true,
+     windows:{'5h':{enabled:true,limit:25},weekly:{enabled:false,limit:20}},
+   })
+   assert.equal(custom.projects[0].customLimits.claude,true)
+   assert.equal(custom.projects[0].agents.claude.blocked,true)
+   assert.ok(reasonFor(policy,cwd,{ORCA_TERMINAL_HANDLE:'t'},now,'claude'))
+   assert.equal(reasonFor(policy,cwd,{ORCA_TERMINAL_HANDLE:'t'},reset5h,'claude'),undefined)
+
+   // 세부 설정을 끄면 기본 주간 한도 모드로 복귀합니다.
+   const reverted=await worker.request('budget.windowLimits',{id:'p',agent:'claude',custom:false})
+   assert.equal(reverted.projects[0].customLimits.claude,false)
+   assert.equal(reverted.projects[0].agents.claude.blocked,false)
+ } finally {await worker.deactivate()}
+})
+
+test('uses Orca accounts.list Codex usage without failing when codex is not on PATH',async()=>{
+ const cwd=path.resolve('fixture'), now=Date.now(), resetWeek=now+86400000
+ const host=mockHost({storage:{language:'en',codexPath:'/abs/obsolete/codex'},results:{
+   'workspace.list':{truncated:false,workspaces:[{id:'w',kind:'worktree',branch:'main',name:'Work',project:'Work',projectId:'p',hostId:'local',path:cwd}]},
+ }})
+ const events=[
+   {cwd,at:now-5000,weight:0,reset:resetWeek,percent:50},
+   {cwd,at:now-1000,weight:10,reset:resetWeek,percent:68},
+ ]
+ const orcaUsage=async()=>({
+   connected:['codex'],
+   codex:{state:'ok',observedAt:now,windows:[{percent:68,minutes:10080,reset:resetWeek,group:null}]},
+   claude:{state:'unavailable',windows:[]},
+   antigravity:{state:'unavailable',windows:[]},
+ })
+ let standaloneReads=0
+ const missingCodex=async()=>{standaloneReads++;throw Error('codexMissing')}
+ const worker=await mountWorker({default:o=>start(o,async()=>events,async()=>{},missingCodex,null,orcaUsage),deactivate},{host})
+ try {
+   const snapshot=await worker.request('budget.get')
+   assert.equal(snapshot.error,'')
+   assert.equal(snapshot.account,68)
+   assert.equal(snapshot.projects[0].used,18)
+   assert.deepEqual(snapshot.connectedAgents,['codex'])
+   assert.equal(standaloneReads,0)
  } finally {await worker.deactivate()}
 })

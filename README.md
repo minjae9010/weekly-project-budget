@@ -1,93 +1,174 @@
 # Project Budget for Orca
 
-Give each local Orca project a weekly allocation for Codex, Claude Code and Antigravity. The sidebar follows the active workspace. It shows usage, the project's remaining allowance and the next reset. Panel text follows Orca's language (Korean or English, with English as the fallback). Numbers and dates follow the selected locale.
+**Give every local Orca project its own weekly AI quota share — before one repository burns through your entire account allowance.**
 
-## Install
+Project Budget adds a dedicated sidebar panel and status bar indicator to Orca for **Codex**, **Claude Code**, and **Antigravity**. It follows your active workspace, separates each project's estimated weekly usage from your overall account quota, and automatically blocks new requests when a project reaches its limit.
 
-Install this checkout with `orca plugin install .`, or enter `minjae9010/weekly-project-budget` in Orca's plugin installer for the latest published release. Review the trusted worker and open **Project Budget**. Requires Orca 1.4.281 or later.
+![Project Budget overview](assets/cover.png)
 
-| Agent | Weekly budget | Measurement |
+## Highlights
+
+- **Per-project weekly share (1–100%)** — Assign each local project a percentage of your weekly account quota (default `20%`) and monitor remaining budget alongside reset times.
+- **Connected AI agents, one panel** — Automatically shows tabs only for currently connected agents (**Codex**, **Claude Code**, and **Antigravity**), each with independent project limits, provider quota windows, and enforcement toggles.
+- **Automatic enforcement** — Block new agent launches, Orca-dispatched prompts, and supported tool calls at the limit, or leave enforcement off for tracking-only mode.
+- **Optional native chat hooks** — Register and manage user-level hooks right from the panel to also block prompts typed directly into agent chats and terminals, with transparent Codex approval and clean one-click removal.
+- **Native Orca experience** — Supports dark and light themes and follows Orca's display language (English and Korean) and locale formatting.
+
+---
+
+## Quick Start
+
+> **Requires:** Orca `1.4.281` or later.
+
+### 1. Install the plugin
+
+- **From Orca Plugins:** Open [Project Budget on orca.dev](https://orca.dev/plugins/minjae9010/weekly-project-budget) and click **Open in Orca**, or search for **Project Budget** in **Settings → Plugins** (after adding the community catalog).
+- **From GitHub or CLI:** Enter `minjae9010/weekly-project-budget` in Orca's plugin installer, or install a local checkout with:
+  ```sh
+  orca plugin install .
+  ```
+- Review the trusted-worker permissions prompt and approve installation. With a workspace open, click **Weekly budget** in the status bar or select **Project Budget** in the right sidebar.
+
+### 2. Choose your project and agent tab
+
+The panel automatically follows your active local Orca workspace, or you can pick any local project from the **Project** dropdown. Only agents currently connected in Orca (or locally configured) appear as tabs so you can inspect each connected agent separately.
+
+![Weekly project share and limit enforcement](assets/screenshot-overview.png)
+
+### 3. Set project shares (%) — default weekly or per-window limits
+
+1. Expand **Budget settings** at the bottom of the panel.
+2. Enter a whole number from **1 to 100** in **Project share (%)** (default is `20%`) and click **Save share**. By default, this applies to weekly limits.
+3. *(Optional)* When an agent exposes multiple quota windows (such as **5-hour limits**, **weekly limits**, or **model-group limits**), turn on **Customize limits per window** to choose which windows are enforced and set a separate percentage for each. Turning it off returns to the default weekly limit.
+4. Turn on **Enforce {agent} limits** inside the project card when you want requests to be blocked at the limit.
+   - Turning enforcement **off** keeps collecting usage in **Tracking only** mode without blocking requests.
+
+### 4. (Optional) Connect native chat-blocking hooks
+
+Out of the box, Orca hooks block new launches, Orca-sent prompts (such as orchestration dispatches), and Claude Code tool calls in local terminals. To also block **prompts you type directly** into an agent chat or terminal:
+
+1. Open the desired agent tab. If hooks are not yet registered, the panel shows a **Chat blocking hooks not registered** banner along with the exact settings file it will update.
+2. Click **Register chat blocking hooks**.
+3. For **Codex**, review the displayed hooks in the panel and click **Approve shown hooks** (or approve them via `/hooks` in a Codex terminal using the same Codex home).
+4. Reopen any already-open chats or terminals so the agent loads the updated hooks.
+
+![Guided native hook setup and Codex approval](assets/screenshot-hooks.png)
+
+---
+
+## Multi-Agent Tracking
+
+Each agent tab displays two separate cards: **This project this week** (the selected project's estimated share against its configured cap) and **Account usage** (overall quota windows and reset times).
+
+![Codex, Claude Code, and Antigravity tabs side by side](assets/screenshot-agents.png)
+
+| Agent | Weekly Quota Source | How Project Share Is Estimated | Reset Schedule |
+| --- | --- | --- | --- |
+| **Codex** | Active local default account rate limits via `codex app-server` | Estimates each project's share of account usage changes, weighted by local session tokens. Polls roughly once per minute and handles manual resets. | Provider weekly reset |
+| **Claude Code** | Weekly account allowance reported by Orca | Weights Orca's reported weekly usage by the project's share of observed local Claude session tokens in that window. Also displays an **All local projects** total. | Provider weekly reset (plus 5-hour window in Account usage) |
+| **Antigravity** | Weekly quota per model group reported by Orca | Estimates project shares of quota increases observed after installing Antigravity hooks, weighted by completed local model invocations. Enforces against each recognized weekly model group and displays the highest share. | Provider weekly reset per model group |
+
+> **Notes on estimation:**
+> - **Claude Code** may show a waiting message until Orca reports the current account window and local session usage is observed.
+> - **Antigravity** needs its hooks installed to attribute quota increases to a project; the first observation in a window establishes a baseline.
+> - Project Budget enforces **individual project limits** — overall account usage or the sum of all projects alone does not trigger a project block.
+> - SSH, WSL, cloud sessions, additional account homes, and other machines are accounted for separately.
+
+---
+
+## Enforcement & Native Hooks
+
+### What gets blocked
+
+| Scope | Built-in Orca Hooks (Default) | + Optional Native Agent Hooks |
 | --- | --- | --- |
-| Codex | The active local default account's reported weekly allowance | Estimated project share of changes in account usage, weighted by local session tokens. The worker checks the account about once a minute and handles manual resets. |
-| Claude Code | Weekly account allowance reported by Orca | Estimates the project share by weighting account usage by the project’s share of observed local Claude tokens in that provider window. |
-| Antigravity | Orca's reported weekly quota for each model group | Estimates project shares of increases observed after installing the Antigravity hooks, weighted by completed local model invocations. |
+| New supported CLI launches | Blocked at limit | Blocked at limit |
+| Prompts sent by Orca (e.g. orchestration dispatches) | Blocked at limit | Blocked at limit |
+| Claude Code tool calls in local Orca terminals | Blocked at limit | Blocked at limit |
+| Prompts & tool calls typed directly in chat / terminal | Not blocked | Blocked at limit *(in runtimes that load hooks)* |
 
-Select the project and agent. Open **Budget settings** to edit **Project share (%)**. Enter 1–100 for any agent. The default allocation is 20% of that agent’s weekly account allowance. Each agent follows its provider reset time.
+The worker refreshes local workspace activity about every 5 seconds. An already-running request can finish before the next check.
 
-Claude Code and Antigravity also show the account usage that Orca already has, including any reported quota windows and reset times. To get it, the worker reads the local endpoint and `authToken` from Orca's `orca-runtime.json` and sends one `accounts.list` request with `refreshUsage: false` only to Orca's local named pipe or Unix socket, so no provider refresh is requested (see [Local data and permissions](#local-data-and-permissions)). Claude can show a waiting message until its next run. Antigravity enforces the project share against each recognized weekly model group and shows the largest estimated share in the project card. Without recent hook activity, quota increases cannot be attributed. The first observation in a window establishes a starting point.
+### Where native hooks are written
 
-## Enforce limits
+Native hooks are written **only** to each agent's default user settings file:
 
-Switch between Codex, Claude Code and Antigravity with the agent tabs. Each tab separates the project budget from the overall account usage. With a 20% project share and 4.7% used, 15.3% remains. The Claude all-projects figure combines the estimated shares of mapped local projects. Project Budget enforces individual project limits.
+| Agent | Settings File | Hook Events Used |
+| --- | --- | --- |
+| **Codex** | `$CODEX_HOME/hooks.json` *(default `~/.codex/hooks.json`)* | `UserPromptSubmit`, `PreToolUse` |
+| **Claude Code** | `$CLAUDE_CONFIG_DIR/settings.json` *(default `~/.claude/settings.json`)* | `UserPromptSubmit`, `PreToolUse` |
+| **Antigravity** | `$GEMINI_HOME/config/hooks.json` *(default `~/.gemini/config/hooks.json`)* | `PreInvocation`, `PreToolUse`, `PostInvocation` |
 
-Each agent has its own enforcement switch across local projects. Turning it off keeps tracking usage. When upgrading from the single switch, all three agents start with its previous setting. The worker checks local workspace activity about every five seconds. Orca's hooks can block supported CLI launches and prompts that Orca sends to existing agent terminals, such as orchestration dispatches. Orca can also stop Claude Code tool calls in local terminals when it runs its blocking tool hook. Directly typed input and native chat prompts need the optional agent hooks in runtimes that load them. An already-running request can finish before the next check. SSH, WSL, cloud sessions, additional account homes and other machines need separate accounting.
+- **Backups & permissions:** Before first modifying any settings file, Project Budget saves a backup next to it as `<file>.orca-project-budget.bak`. File permissions are preserved, and symlinks are updated at their target rather than replaced.
+- **Sessions outside Orca:** Because agents load native hooks themselves, the guard also runs in non-Orca sessions. When no Orca session environment variables are present, the guard exits immediately without reading policy, blocking requests, or recording data.
+- **Orca-managed account profiles:** Project Budget never reads or modifies account profiles stored inside Orca's own data folder and rejects settings paths pointing there. Sessions using an Orca-managed account rely only on Orca's built-in launch, prompt, and tool checks.
 
-Select an agent tab in **Project Budget**. If its chat-blocking hooks are missing, the panel shows a registration action and the settings file it will change. After registration it checks the settings again. For pending Codex hooks, review the displayed hooks and approve them in the panel or use `/hooks` in a Codex terminal that uses the same Codex home. The setup controls disappear once the required hooks are configured and any required Codex approvals are confirmed. Reopen an existing chat or terminal to load newly configured hooks.
+### CLI hook management (optional)
 
-### Where the native hooks go
-
-The optional hooks are written only to each agent's default user settings file:
-
-| Agent | Settings file |
-| --- | --- |
-| Codex | `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`) |
-| Claude Code | `$CLAUDE_CONFIG_DIR/settings.json` (default `~/.claude/settings.json`) |
-| Antigravity | `$GEMINI_HOME/config/hooks.json` (default `~/.gemini/config/hooks.json`) |
-
-Project Budget never reads or changes the account profiles that Orca manages inside its own data folder, and it refuses a settings folder located there. Sessions that use an Orca-managed account are limited only by Orca's own launch, prompt and tool checks. Hooks that versions 0.8.4–0.8.7 added to those profiles are left untouched. Once the guard scripts are removed they can no longer run the guard, and the agent reports them as failed hooks without blocking the session. To stop that, delete the handlers that reference `.orca-project-budget` from those profiles' hook files.
-
-Native hooks are loaded by the agent itself, so the agent also runs them in sessions started outside Orca. In those sessions the guard finds no Orca session variables and exits immediately: it does not read the policy, block anything or record any data.
-
-You can also register from a checkout with Node.js on PATH:
+If you prefer managing hooks from a local checkout (requires Node.js on `PATH`):
 
 ```sh
+# Register hooks for one or more agents
 node setup-hooks.mjs codex claude antigravity
+
+# Register with a custom Codex home (paths inside Orca's data folder are rejected)
+node setup-hooks.mjs codex --codex-home "/absolute/path"
+
+# Remove hooks
+node setup-hooks.mjs --remove           # all agents
+node setup-hooks.mjs --remove codex     # one agent only
 ```
 
-The command merges dedicated handlers into the selected agents' default user settings and copies a versioned guard into `~/.orca-project-budget`. It preserves other hooks and does not grant trust. In Codex, review the new **UserPromptSubmit** and **PreToolUse** entries in `/hooks`. Restart sessions so the agents load their updated settings. Claude uses **UserPromptSubmit** and **PreToolUse**. Antigravity uses **PostInvocation** to record completed calls and **PreInvocation** and **PreToolUse** to block subsequent model calls or tools. This requires an Antigravity runtime that loads those hooks. A disabled or stale Orca policy lets requests proceed. To use a different Codex home of your own, pass `--codex-home "/absolute/path"`. Paths inside Orca's data folder are rejected.
+The command merges dedicated handlers into the selected settings files, copies a versioned guard into `~/.orca-project-budget`, preserves all other hooks, and never auto-grants trust. For Codex, review the added entries via `/hooks` (or inside the panel) and restart sessions to load them.
 
-### Remove the hooks
+---
 
-Use **Remove hooks** on an agent tab, or **Remove all Project Budget hooks** in **Budget settings**. Both ask for confirmation first. From a checkout you can run:
+## Settings & Clean Removal
 
-```sh
-node setup-hooks.mjs --remove           # every agent
-node setup-hooks.mjs --remove codex     # one agent
-```
+Inside an agent tab, expand **Budget settings** to edit a project's default weekly share or set separate limits for each quota window.
 
-Before Project Budget first changes an agent settings file, it saves a copy next to it as `<file>.orca-project-budget.bak`. Writes keep the file's permissions, and a symbolic link to the settings file is updated at its target instead of being replaced. Removal deletes only the Project Budget handlers (and the plugin's `orca-project-budget` group in Antigravity's `config/hooks.json`), drops hook groups and events it leaves empty and keeps every other hook. It also removes the Codex `hooks.state` approvals that the panel recorded in `~/.orca-project-budget/codex-trust.json`, then deletes the guard scripts in `~/.orca-project-budget` once no settings file refers to them. Approvals you granted yourself with `/hooks` remain under Codex's control. Removing approvals needs Codex to run. If it cannot, the panel says how many approvals are left: fix the Codex executable in **Budget settings** and run the removal again, or delete those entries from `hooks.state` in the Codex `config.toml`. Codex's `/hooks` list may no longer show them once the hook entries are gone. Remove the hooks before uninstalling the plugin. After uninstalling, you can delete the `~/.orca-project-budget` folder, which then holds only the enforcement policy and the Antigravity call log.
+The separate **Settings** tab is available even when no agents are connected:
 
-In the panel, check that the selected agent's **Enforce limits** switch is on. Saving a project share while enforcement is off keeps collecting usage and leaves requests allowed.
+1. **Account usage display** — Switch all **Account usage** cards between **Used (%)** and **Remaining (%)**.
+2. **Remove all Project Budget hooks** — Cleanly remove all handlers before uninstalling the plugin.
 
-## Local data and permissions
+### Removing hooks before uninstalling
 
-The worker reads local agent session files and keeps usage metadata in memory. The plugin writes its local enforcement policy to `~/.orca-project-budget/policy.json`. Antigravity hooks record a directory, timestamp, model group and hashed invocation identifier in the same folder. Orca plugin storage contains settings, the optional Codex executable path and assigned quota totals. No prompts are recorded by the Antigravity hooks, and the plugin does not publish transcripts. Missing hooks, unobserved account usage, delayed refreshes and different model costs can affect attribution.
+You can remove hooks per agent via **Remove hooks** on the agent tab, or all at once via **Remove all Project Budget hooks** on the **Settings** tab (both ask for confirmation).
 
-**Codex account usage.** The worker runs `codex app-server` and asks the signed-in Codex account for its rate limits. The executable is the absolute path set in **Budget settings** (Codex tab), otherwise the absolute path in the `PROJECT_BUDGET_CODEX_PATH` environment variable, otherwise the first `codex` (`codex.exe` on Windows) found in an absolute `PATH` entry. Relative `PATH` entries are skipped and no shell is used. The plugin does not use the Codex runtime that Orca keeps in its own data folder, and it rejects paths inside that folder. If no executable is found, the panel asks you to set one and nothing is started.
+Removal:
+- Deletes **only** Project Budget handlers (including the `orca-project-budget` group in Antigravity's `config/hooks.json`) and prunes empty groups/events while keeping all other hooks intact.
+- Reverts Codex `hooks.state` approvals recorded by the panel in `~/.orca-project-budget/codex-trust.json` *(approvals you granted manually with `/hooks` remain under Codex's control)*.
+- Deletes guard scripts in `~/.orca-project-budget` once no settings file references them.
 
-**Claude Code and Antigravity account usage.** To read the usage that Orca already has, the worker opens Orca's runtime metadata file `orca-runtime.json` in Orca's user data folder (`ORCA_USER_DATA_PATH`, or `%APPDATA%\orca` on Windows, `~/Library/Application Support/orca` on macOS and `$XDG_CONFIG_HOME/orca` on Linux). From it the worker takes the local endpoint and the `authToken`, and sends one `accounts.list` request with `refreshUsage: false` about every 30 seconds. The token is sent only to Orca's local named pipe (`\\.\pipe\orca…` on Windows) or Unix socket. On macOS and Linux the metadata file, the socket and its folder must belong to you and be private to you. The token is held only for that request. It is never stored, logged or sent anywhere else, and no provider refresh is requested.
+> **Tip:** Remove hooks **before** uninstalling the plugin. After uninstalling, you can also delete `~/.orca-project-budget`, which then contains only the enforcement policy file and Antigravity invocation log. If Codex was unavailable and hook approvals remain, open Codex in Orca and try removing the hooks again.
 
-Orca grants only two capabilities: `workspace:read` for project mapping and terminal lookup, and `storage:own` for settings. The launch hook only checks recognized agents in mapped local projects. The enforcement policy file is written only while a Project Budget guard script is installed. Native hook setup, approval and removal run only when you choose them in the panel or run `setup-hooks.mjs`.
+---
 
-## 한국어
+## Local Data, Privacy & Permissions
 
-에이전트 탭에서 프로젝트 예산과 계정 전체 사용량을 따로 볼 수 있습니다. **예산 설정**에서 에이전트별 프로젝트 배분율을 바꿀 수 있습니다. 세 에이전트 모두 계정 주간 한도를 기준으로 프로젝트 배분율(1~100%)을 설정합니다. Claude Code는 같은 주간 창에서 관측된 로컬 토큰 비중으로 프로젝트 사용률을 추정합니다. **한도 적용**을 끄면 사용량만 집계하며, 계정 전체 또는 프로젝트 합계만으로는 차단하지 않습니다.
+Project Budget runs locally on your machine and requests only two Orca capabilities:
 
-채팅 차단 훅이 빠진 에이전트 탭에는 등록 안내와 변경할 설정 파일이 표시됩니다. 등록하면 패널이 설정을 다시 확인합니다. Codex의 승인 대기 훅은 패널에서 검토·승인하거나 같은 Codex 홈을 쓰는 Codex 터미널에서 `/hooks`로 승인할 수 있습니다. 설정이 완료되면 등록·승인 안내가 사라집니다. 기존 채팅이나 터미널에는 다시 열 때 새 훅이 적용됩니다.
+- **`workspace:read`** — Maps local workspaces to projects and inspects local terminals.
+- **`storage:own`** — Stores plugin settings and assigned quota totals.
 
-네이티브 훅은 각 에이전트의 기본 사용자 설정 파일에만 등록됩니다: Codex는 `$CODEX_HOME/hooks.json`(기본 `~/.codex`), Claude Code는 `$CLAUDE_CONFIG_DIR/settings.json`(기본 `~/.claude`), Antigravity는 `$GEMINI_HOME/config/hooks.json`(기본 `~/.gemini`). Orca가 자체 데이터 폴더에서 관리하는 계정 프로필은 읽거나 수정하지 않으며, 그 안을 가리키는 설정 폴더는 거부합니다. Orca 관리 계정 세션에는 Orca 자체의 실행·요청·도구 검사만 적용됩니다. 0.8.4~0.8.7이 해당 프로필에 추가한 훅은 그대로 두므로, 가드 스크립트를 삭제한 뒤 실패한 훅으로 표시되면 그 프로필의 훅 파일에서 `.orca-project-budget`을 참조하는 핸들러를 삭제하세요.
+### How data is handled
 
-네이티브 훅은 에이전트가 직접 불러오므로 Orca 밖에서 시작한 세션에서도 실행됩니다. 이 경우 Orca 세션 환경 변수가 없으므로 가드는 정책을 읽거나 차단·기록하지 않고 즉시 종료합니다.
+- **No prompt logging or external telemetry:** Antigravity hooks record only a directory, timestamp, model group, and hashed invocation identifier in `~/.orca-project-budget`. No prompts or transcripts are stored or published.
+- **Policy file:** `~/.orca-project-budget/policy.json` is written only while a Project Budget guard script is installed. A disabled or stale policy always allows requests to proceed.
+- **Codex usage and hook status:** Uses `codex app-server` directly (no shell). Project Budget detects the installed runtime Orca is using, or uses the newest complete Orca runtime when there is no active version hint. If Orca has no usable runtime, it searches absolute `PATH` entries and standard install directories, including Windows global npm installs. This does not use Orca-managed account homes.
+- **Claude Code & Antigravity usage lookup:** Reads Orca's local endpoint and `authToken` from `orca-runtime.json` in Orca's user data folder (`ORCA_USER_DATA_PATH`, `%APPDATA%\orca` on Windows, `~/Library/Application Support/orca` on macOS, or `$XDG_CONFIG_HOME/orca` on Linux) and sends one `accounts.list` request with `refreshUsage: false` about every 30 seconds over Orca's local named pipe or Unix socket. On macOS/Linux, ownership and private permissions on the metadata file, socket, and parent folder are verified. The token is held only for that request — never stored, logged, or sent elsewhere — and no provider refresh is triggered.
 
-훅은 에이전트 탭의 **훅 제거**, **예산 설정**의 **모든 Project Budget 훅 제거**(둘 다 한 번 더 확인), 또는 `node setup-hooks.mjs --remove [에이전트]`로 한 번에 제거할 수 있습니다. 이 플러그인의 핸들러(Antigravity의 `orca-project-budget` 그룹 포함)만 삭제하고 비게 된 그룹과 이벤트를 정리하며 다른 훅은 유지합니다. 패널이 `~/.orca-project-budget/codex-trust.json`에 기록한 Codex `hooks.state` 승인도 되돌리고, 더 이상 참조되지 않는 `~/.orca-project-budget`의 가드 스크립트를 삭제합니다. `/hooks`에서 직접 승인한 항목은 Codex가 관리합니다. 승인을 지우려면 Codex를 실행해야 하므로, 남은 승인이 표시되면 **예산 설정**에서 Codex 실행 파일을 확인한 뒤 제거를 다시 실행하거나 Codex `config.toml`의 `hooks.state`에서 해당 항목을 지우세요. 설정 파일을 처음 수정하기 전에는 같은 폴더에 `<파일>.orca-project-budget.bak` 백업을 만들고, 파일 권한과 심볼릭 링크를 유지합니다. 플러그인을 삭제하기 전에 훅을 제거하세요. 플러그인 삭제 후에는 정책 파일과 Antigravity 호출 기록만 남은 `~/.orca-project-budget` 폴더를 삭제해도 됩니다.
+<details>
+<summary><strong>Upgrading from v0.8.4–v0.8.7 (Orca-managed profile cleanup note)</strong></summary>
 
-Codex 사용률은 **예산 설정**(Codex 탭)에서 지정한 절대 경로, `PROJECT_BUDGET_CODEX_PATH` 환경 변수의 절대 경로, 또는 `PATH`의 절대 경로 항목에서 찾은 `codex`(Windows는 `codex.exe`)로 셸 없이 `codex app-server`를 실행해 조회합니다. Orca 데이터 폴더의 내장 Codex 런타임은 사용하지 않습니다.
+Versions `0.8.4–0.8.7` could write hooks into Orca-managed account profiles. Current versions never read or modify those profiles and leave any older hooks untouched. Once guard scripts are removed, an agent may report those leftover entries as failed hooks without blocking the session. To silence those warnings, remove any handlers referencing `.orca-project-budget` from those profiles' hook files.
 
-Claude Code·Antigravity 계정 사용량은 Orca 사용자 데이터 폴더의 `orca-runtime.json`에서 로컬 엔드포인트와 `authToken`을 읽어 `accounts.list` 요청(`refreshUsage: false`)으로 가져옵니다. 토큰은 Orca의 로컬 명명된 파이프(Windows) 또는 Unix 소켓으로만 전송되며 저장·로그 기록·외부 전송되지 않습니다.
+</details>
 
-플러그인은 `workspace:read`(프로젝트 매핑과 터미널 확인)와 `storage:own`(설정 저장) 권한만 요청합니다. 정책 파일은 가드 스크립트가 설치되어 있을 때만 기록합니다.
+---
 
-## Check a checkout
+## Development & Verification
 
 ```sh
 orca plugin types .
@@ -95,3 +176,7 @@ orca plugin validate .
 orca plugin test .
 orca plugin check .
 ```
+
+## License
+
+[MIT](LICENSE)

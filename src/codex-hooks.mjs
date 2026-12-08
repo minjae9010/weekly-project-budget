@@ -3,11 +3,12 @@ import path from 'node:path'
 import {spawn} from 'node:child_process'
 import {createInterface} from 'node:readline'
 import {lstat,realpath} from 'node:fs/promises'
-import {codexExecutable} from './account.mjs'
+import {resolveCodexSpawn} from './account.mjs'
 import {agentHookDefinition,agentHookFiles,isInsideProfile,readHookSettings,readRegularFile,saveChanges} from './setup.mjs'
 
 async function withCodex(home,cwd,use,codexOptions) {
-  const child=spawn(await codexExecutable(codexOptions),['app-server','--listen','stdio://'],{
+  const launch=await resolveCodexSpawn(codexOptions)
+  const child=spawn(launch.command,[...launch.args,'app-server','--listen','stdio://'],{
     cwd,env:{...process.env,...codexOptions.env,CODEX_HOME:home},
     stdio:['pipe','pipe','ignore'],windowsHide:true,shell:false,
   })
@@ -65,7 +66,7 @@ const validHash=hash=>typeof hash==='string' && /^sha256:[0-9a-f]{64}$/.test(has
 const validKey=key=>typeof key==='string' && key.length>0 && !/[\u0000-\u001f\u007f]/.test(key)
 const record=value=>value!==null && typeof value==='object' && !Array.isArray(value)
 const own=(value,key)=>record(value) && Object.hasOwn(value,key) ? value[key] : undefined
-const pathErrors=new Set(['codexMissing','codexPathInvalid','orcaManagedHome'])
+const pathErrors=new Set(['codexMissing','orcaManagedHome'])
 
 async function matchingHooks(call,cwd,file,command) {
   const {data}=await call('hooks/list',{cwds:[cwd]})
@@ -114,7 +115,7 @@ function ledgerEntry(item) {
     validKey(item.key) && validHash(item.hash) && (!Object.hasOwn(item,'previous') || record(item.previous))
 }
 
-export function codexHookApproval({home=os.homedir(),withRpc=withCodex,getCodexPath,...options}={}) {
+export function codexHookApproval({home=os.homedir(),withRpc=withCodex,...options}={}) {
   const ledgerFile=path.join(home,'.orca-project-budget','codex-trust.json')
   let queue=Promise.resolve()
   function serial(work) {
@@ -144,7 +145,7 @@ export function codexHookApproval({home=os.homedir(),withRpc=withCodex,getCodexP
     return {codexHome,configFile}
   }
   function rpc(codexHome,use) {
-    return withRpc(codexHome,home,use,{configured:getCodexPath?.(),env:options.env,profile:options.profile})
+    return withRpc(codexHome,home,use,{env:options.env,profile:options.profile})
   }
   async function definition() {
     const {target,guard,command}=await agentHookDefinition('codex',home)

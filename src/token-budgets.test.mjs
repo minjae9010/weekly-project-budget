@@ -31,3 +31,22 @@ test('Claude usage is deduplicated and expires with the Claude account window',a
   assert.equal(reasonFor(policy,project,{ORCA_TERMINAL_HANDLE:'t'},now,'gemini'),undefined)
  } finally {await rm(temp,{recursive:true,force:true})}
 })
+
+test('Claude token scanner scopes 5-hour windows separately from weekly windows',async()=>{
+ const temp=await mkdtemp(path.join(os.tmpdir(),'weekly-budget-5h-'))
+ try {
+  const claude=path.join(temp,'claude'),project=path.join(temp,'project')
+  await mkdir(claude)
+  const now=Date.now()
+  const oldRow={type:'assistant',cwd:project,timestamp:new Date(now-24*3600000).toISOString(),
+    message:{id:'old',usage:{input_tokens:100}}}
+  const recentRow={type:'assistant',cwd:project,timestamp:new Date(now-30*60000).toISOString(),
+    message:{id:'recent',usage:{input_tokens:25}}}
+  await writeFile(path.join(claude,'log.jsonl'),[oldRow,recentRow].map(r=>JSON.stringify(r)).join('\n')+'\n')
+  const scan=tokenScanner({claude}),spaces=[{path:project,projectId:'p'}]
+  const weekScan=await scan('claude',spaces,{reset:now+3*86400000,minutes:10080},now)
+  const fiveHourScan=await scan('claude',spaces,{reset:now+2*3600000,minutes:300},now)
+  assert.deepEqual(weekScan.used,{p:125})
+  assert.deepEqual(fiveHourScan.used,{p:25})
+ } finally {await rm(temp,{recursive:true,force:true})}
+})

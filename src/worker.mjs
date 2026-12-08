@@ -1,21 +1,26 @@
 import path from 'node:path'
 import os from 'node:os'
 import { estimate, scanner, recordAccount } from './usage.mjs'
-import { codexExecutable, readWeeklyLimit, validateCodexPath } from './account.mjs'
+import { readAccountLimits } from './account.mjs'
 import * as guard from './guard.mjs'
 import { tokenAgents, tokenScanner } from './token-budgets.mjs'
 import { readOrcaAccountUsage } from './orca-account-usage.mjs'
-import { assignAntigravityUsage, projectPercent, readInvocations } from './antigravity.mjs'
+import { antigravityWindowKey, assignAntigravityUsage, projectPercent, readInvocations } from './antigravity.mjs'
 import { cleanupGuards, installAgentHooks, isInsideProfile, registrationState, removeAgentHooks } from './setup.mjs'
 import { codexHookApproval } from './codex-hooks.mjs'
 import { randomUUID } from 'node:crypto'
+import { openBudgetPanel } from './open-budget-panel.mjs'
 
 let timer
 const supportedAgents = ['codex', ...tokenAgents, 'antigravity']
 // 패널에 그대로 전달할 수 있는 Codex 실행 파일 오류 코드입니다.
-const codexErrors = ['codexMissing', 'codexPathInvalid', 'orcaManagedHome']
+const codexErrors = ['codexMissing', 'orcaManagedHome']
 const errorCode = error => error instanceof Error ? error.message : String(error)
-const {denialMessage} = guard
+const {denialMessage, antigravityPool} = guard
+const periodKey = minutes => minutes === 10080 ? 'weekly' : minutes === 300 ? '5h' : `${minutes}m`
+const slug = text => text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'group'
+const claudeWindowKey = window => window.group ? `${slug(window.group)}:${periodKey(window.minutes)}` : periodKey(window.minutes)
+const sortWindows = (a, b) => a.minutes - b.minutes || (a.group || '').localeCompare(b.group || '')
 // 연속 실패 횟수에 따라 10초에서 시작해 최대 5분까지 늘어나는 재시도 간격입니다.
 export const accountRetryDelay = failures => Math.min(300000, 10000 * 2 ** Math.min(Math.max(failures, 1) - 1, 5))
 export default function activate(orca) {
@@ -27,64 +32,218 @@ export default function activate(orca) {
   const writePolicy = async policy => {
     if (typeof guard.hasInstalledGuard !== 'function' || await guard.hasInstalledGuard()) await guard.savePolicy(policy)
   }
-  return start(orca, safeScan, writePolicy, readWeeklyLimit, tokenScanner(), readOrcaAccountUsage)
+  return start(orca, safeScan, writePolicy, readAccountLimits, tokenScanner(), readOrcaAccountUsage)
 }
 export function start(orca, scan, writePolicy = async()=>{}, readAccount = null, scanTokens = null, readOrcaUsage = null,
   scanInvocations = readInvocations, installHooks = installAgentHooks, hookApproval = null,
-  removeHooks = removeAgentHooks, cleanGuards = cleanupGuards, checkHooks = registrationState,
-  resolveCodex = codexExecutable, checkCodexPath = validateCodexPath) {
-  // 패널에서 지정한 Codex 실행 파일 경로입니다. null이면 환경 변수 또는 PATH에서 찾습니다.
-  let codexPath = null, codexError = ''
-  hookApproval ??= codexHookApproval({getCodexPath:()=>codexPath})
+  removeHooks = removeAgentHooks, cleanGuards = cleanupGuards, checkHooks = registrationState) {
+  let codexError = ''
+  hookApproval ??= codexHookApproval()
   let hookReview = null
   let language = Intl.DateTimeFormat().resolvedOptions().locale.startsWith('ko') ? 'ko' : 'en'
+  orca.commands.register('budget.open', async (_args, {signal}) => {
+    try {
+      await openBudgetPanel({signal})
+    } catch (error) {
+      if (signal.aborted) return
+      orca.log(`Could not open Project Budget: ${errorCode(error)}`)
+      return language === 'ko'
+        ? '예산 패널을 열 수 없습니다. 워크스페이스를 연 뒤 오른쪽 사이드바에서 Project Budget을 선택하세요.'
+        : 'Could not open the budget panel. Open a workspace and select Project Budget in the right sidebar.'
+    }
+  })
   async function updateStatusLabel() {
     if (orca.host.has('statusBar.update')) {
-      await orca.host.call('statusBar.update', {id:'budget', text:language === 'ko' ? '주간 예산' : 'Weekly budget'}).catch(()=>{})
+      const korean = language === 'ko'
+      await orca.host.call('statusBar.update', {id:'budget', text:korean ? '주간 예산' : 'Weekly budget',
+        tooltip:korean ? '프로젝트 예산 열기' : 'Open Project Budget'}).catch(()=>{})
     }
   }
   let shares={}
+  let windowLimits={}
   const tokens={}
-  let account=null, nextRead=0, accountFailures=0
-  let accountUsage = {}, nextOrcaRead = 0
+  const tokensByWindow={}
+  let account=null, accountWindows={}, nextRead=0, accountFailures=0
+  let accountUsage = {}, orcaConnected = null, nextOrcaRead = 0
   let antigravityWindows = {}
   let enabledAgents = {codex: true, claude: true, antigravity: true}
-  let limits = {}, spaces = [], sample = {reset:0, account:null, used:{}}, error = '', ready = false
+  let limits = {}, spaces = [], sample = {reset:0, account:null, used:{}}, codexSamples = {}, error = '', ready = false
   let queue = Promise.resolve()
   const serial = job => { const running = queue.then(job); queue = running.catch(()=>{}); return running }
   const cap = (id,agent='codex') => (agent==='codex'?limits[id]:shares[agent]?.[id]) ?? 20
-  const activeAntigravity = () => Object.values(antigravityWindows).filter(window => window.reset > Date.now())
-  const claudeWeek = () => accountUsage.claude?.windows?.find(w=>w.minutes===10080 && !w.group && w.reset>Date.now())
-  function claudeShare(id){
-    const window=claudeWeek(), data=tokens.claude
-    if(!window || !data || data.error || data.reset!==window.reset) return null
-    if(window.percent===0) return 0
-    return data.total>0 ? window.percent*((data.used[id]||0)/data.total) : null
+  // 기본 모드에서는 주간 한도만 적용하고, 세부 설정을 켠 경우 창별 켜기/끄기와 배분율을 따릅니다.
+  function windowRule(id, agent, key, minutes) {
+    const base = cap(id, agent)
+    const custom = windowLimits[agent]?.[id]
+    if (!custom?.custom) return { enabled: minutes === 10080, limit: base }
+    const entry = custom.windows?.[key]
+    if (entry && typeof entry.enabled === 'boolean' && Number.isInteger(entry.limit) && entry.limit >= 1 && entry.limit <= 100) {
+      return entry
+    }
+    return { enabled: minutes === 10080, limit: base }
   }
-  const antigravityBlockReset = id => enabledAgents.antigravity
-    ? Math.max(0,...activeAntigravity().filter(w => (projectPercent(w,id) ?? 0) >= cap(id,'antigravity')).map(w => w.reset))
-    : 0
-  const blocked = (id,agent='codex') => {
-    if(enabledAgents[agent] !== true)return false
-    if(agent==='codex')return sample.reset>Date.now() && (sample.used[id]||0)>=cap(id)
-    if(agent==='antigravity')return antigravityBlockReset(id)>0
-    return agent==='claude' && (claudeShare(id) ?? 0)>=cap(id,agent)
+  const hasCustomLimits = (id, agent) => windowLimits[agent]?.[id]?.custom === true
+  const activeAntigravityEntries = (now = Date.now()) => Object.entries(antigravityWindows)
+    .filter(([, window]) => window.reset > now)
+    .map(([key, window]) => ({
+      key,
+      window,
+      minutes: window.minutes ?? (key.endsWith(':5h') ? 300 : 10080),
+      group: window.group ?? (key.startsWith('gemini') ? 'Gemini Models' : key.startsWith('claude-gpt') ? 'Claude and GPT models' : null),
+    }))
+  const claudeActiveWindows = (now = Date.now()) => (accountUsage.claude?.windows ?? [])
+    .filter(w => w.reset && w.reset > now)
+    .map(w => ({...w, key: claudeWindowKey(w)}))
+    .sort(sortWindows)
+  const claudeWeek = (now = Date.now()) => claudeActiveWindows(now).find(w => w.minutes === 10080 && !w.group)
+  function claudeWindowShare(id, window) {
+    const data = window ? (tokensByWindow.claude?.[window.key] ?? (window.key === 'weekly' ? tokens.claude : null)) : null
+    if (!window || !data || data.error || data.reset !== window.reset) return null
+    if (window.percent === 0) return 0
+    return data.total > 0 ? window.percent * ((data.used[id] || 0) / data.total) : null
   }
-  const snapshot = () => ({enabledAgents, ready, error, reset:sample.reset, account:sample.account, accountUsage,projects:[...new Set(spaces.map(s=>s.projectId))].map(id=>{
-    const group = spaces.filter(s=>s.projectId===id)
-    const agents=Object.fromEntries(tokenAgents.map(a=>[a,{used:claudeShare(id),reset:claudeWeek()?.reset||0,limit:cap(id,a),blocked:blocked(id,a),error:tokens[a]?.error||''}]))
-    const windows=activeAntigravity()
-    const busiest=windows.filter(w=>Object.hasOwn(w.projects,id)).sort((a,b)=>b.projects[id]-a.projects[id]||b.reset-a.reset)[0]
-    const antigravity={used:busiest ? projectPercent(busiest,id) : null,
-      limit:cap(id,'antigravity'),blocked:blocked(id,'antigravity'),reset:antigravityBlockReset(id)||busiest?.reset||0}
-    return {id,name:group[0].project || group[0].name,limit:cap(id),used:sample.used[id] || 0,blocked:blocked(id),agents,antigravity}
-  })})
+  function claudeShare(id) {
+    return claudeWindowShare(id, claudeWeek())
+  }
+  function codexWindowBudgets(id, now = Date.now()) {
+    const keys = new Set([...Object.keys(accountWindows), ...Object.keys(codexSamples)])
+    const list = []
+    for (const key of keys) {
+      const acc = accountWindows[key]
+      const est = codexSamples[key]
+      const reset = (est?.reset > now ? est.reset : 0) || (acc?.reset > now ? acc.reset : 0)
+      if (!reset) continue
+      const minutes = acc?.minutes ?? est?.minutes ?? (key === '5h' ? 300 : 10080)
+      const hasAccount = acc?.reset > now || est?.account != null
+      const used = hasAccount ? (est?.used?.[id] || 0) : null
+      const rule = windowRule(id, 'codex', key, minutes)
+      const isBlocked = enabledAgents.codex === true && rule.enabled && used !== null && used >= rule.limit && reset > now
+      list.push({ key, minutes, group: null, used, limit: rule.limit, enabled: rule.enabled, blocked: isBlocked, reset })
+    }
+    return list.sort(sortWindows)
+  }
+  function claudeWindowBudgets(id, now = Date.now()) {
+    return claudeActiveWindows(now).map(window => {
+      const used = claudeWindowShare(id, window)
+      const rule = windowRule(id, 'claude', window.key, window.minutes)
+      const isBlocked = enabledAgents.claude === true && rule.enabled && used !== null && used >= rule.limit && window.reset > now
+      return { key: window.key, minutes: window.minutes, group: window.group ?? null, used,
+        limit: rule.limit, enabled: rule.enabled, blocked: isBlocked, reset: window.reset }
+    })
+  }
+  function antigravityWindowBudgets(id, now = Date.now()) {
+    const byKey = new Map()
+    for (const entry of activeAntigravityEntries(now)) {
+      const used = Object.hasOwn(entry.window.projects, id) ? projectPercent(entry.window, id) : null
+      const rule = windowRule(id, 'antigravity', entry.key, entry.minutes)
+      const isBlocked = enabledAgents.antigravity === true && rule.enabled && used !== null && used >= rule.limit && entry.window.reset > now
+      byKey.set(entry.key, {
+        key: entry.key, minutes: entry.minutes, group: entry.group, used,
+        limit: rule.limit, enabled: rule.enabled, blocked: isBlocked, reset: entry.window.reset,
+      })
+    }
+    // 아직 호출 기록이 없는 활성 Antigravity 한도 창도 세부 설정에 표시할 수 있도록 포함합니다.
+    for (const window of accountUsage.antigravity?.windows ?? []) {
+      if (!Number.isFinite(window.minutes) || window.minutes <= 0 || !window.reset || window.reset <= now) continue
+      const pool = window.group ? antigravityPool(window.group) : 'all'
+      if (!pool) continue
+      const key = antigravityWindowKey(pool, window.minutes)
+      if (byKey.has(key)) continue
+      const rule = windowRule(id, 'antigravity', key, window.minutes)
+      byKey.set(key, {
+        key, minutes: window.minutes, group: window.group ?? null, used: null,
+        limit: rule.limit, enabled: rule.enabled, blocked: false, reset: window.reset,
+      })
+    }
+    return [...byKey.values()].sort(sortWindows)
+  }
+  function windowsFor(id, agent, now = Date.now()) {
+    if (agent === 'codex') return codexWindowBudgets(id, now)
+    if (agent === 'claude') return claudeWindowBudgets(id, now)
+    if (agent === 'antigravity') return antigravityWindowBudgets(id, now)
+    return []
+  }
+  function blockedReset(id, agent, now = Date.now()) {
+    if (enabledAgents[agent] !== true) return 0
+    return Math.max(0, ...windowsFor(id, agent, now).filter(w => w.blocked).map(w => w.reset))
+  }
+  const blocked = (id,agent='codex') => blockedReset(id, agent) > 0
+  function codexAccountSummary(now = Date.now()) {
+    const live = Object.values(accountWindows)
+      .filter(w => w.reset > now)
+      .map(w => ({ percent: w.percent, minutes: w.minutes, reset: w.reset, group: null }))
+      .sort(sortWindows)
+    if (live.length) return { state: 'ok', windows: live }
+    if (accountUsage.codex?.state === 'ok' && accountUsage.codex.windows.length) return accountUsage.codex
+    return null
+  }
+  function resolvedConnectedAgents() {
+    if (!orcaConnected) return undefined
+    const set = new Set(orcaConnected)
+    if (account || Object.keys(accountWindows).length > 0) set.add('codex')
+    return supportedAgents.filter(agent => set.has(agent))
+  }
+  const snapshot = () => {
+    const now = Date.now()
+    const codexAccount = codexAccountSummary(now)
+    const usageOut = {
+      ...(accountUsage.claude ? { claude: accountUsage.claude } : {}),
+      ...(accountUsage.antigravity ? { antigravity: accountUsage.antigravity } : {}),
+      ...(codexAccount ? { codex: codexAccount } : {}),
+    }
+    const connectedAgents = resolvedConnectedAgents()
+    return {
+      enabledAgents,
+      ...(connectedAgents ? { connectedAgents } : {}),
+      ready, error, reset: sample.reset, account: sample.account,
+      accountUsage: usageOut,
+      projects: [...new Set(spaces.map(s=>s.projectId))].map(id=>{
+        const group = spaces.filter(s=>s.projectId===id)
+        const codexList = codexWindowBudgets(id, now)
+        const claudeList = claudeWindowBudgets(id, now)
+        const agList = antigravityWindowBudgets(id, now)
+        const agMeasured = agList.filter(w => w.used !== null)
+        const busiest = agMeasured.sort((a,b)=>(b.used - a.used) || (b.reset - a.reset))[0]
+        const agBlockReset = Math.max(0, ...agList.filter(w => w.blocked).map(w => w.reset))
+        const agents = Object.fromEntries(tokenAgents.map(a=>[a,{
+          used: claudeShare(id),
+          reset: claudeWeek(now)?.reset || 0,
+          limit: cap(id,a),
+          blocked: claudeList.some(w => w.blocked),
+          error: tokens[a]?.error || '',
+        }]))
+        const antigravity = {
+          used: busiest ? busiest.used : null,
+          limit: cap(id,'antigravity'),
+          blocked: agBlockReset > 0,
+          reset: agBlockReset || busiest?.reset || 0,
+        }
+        return {
+          id,
+          name: group[0].project || group[0].name,
+          limit: cap(id),
+          used: sample.used[id] || 0,
+          blocked: codexList.some(w => w.blocked),
+          agents,
+          antigravity,
+          windows: { codex: codexList, claude: claudeList, antigravity: agList },
+          customLimits: {
+            codex: hasCustomLimits(id, 'codex'),
+            claude: hasCustomLimits(id, 'claude'),
+            antigravity: hasCustomLimits(id, 'antigravity'),
+          },
+        }
+      }),
+    }
+  }
   const publish = () => orca.panels.post('budget.changed',snapshot())
   async function updateOrcaUsage() {
     if (!readOrcaUsage || Date.now() < nextOrcaRead) return
     nextOrcaRead = Date.now() + 30000
     try {
-      accountUsage = await readOrcaUsage()
+      const result = await readOrcaUsage()
+      accountUsage = result || {}
+      if (Array.isArray(result?.connected)) orcaConnected = result.connected
     } catch {
       const unavailable = {state:'unavailable', windows:[]}
       accountUsage = {claude:unavailable, antigravity:unavailable}
@@ -102,12 +261,31 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
   async function enforce() {
     // Installed native hooks read this boolean first, then the selected agent's blocked flag.
     const enabled = Object.values(enabledAgents).some(Boolean)
+    const now = Date.now()
     await writePolicy({enabled, language, reset:sample.reset, resets:Object.fromEntries(tokenAgents.map(a=>[a,tokens[a]?.reset||0])),spaces:spaces.map(s=>{
-      const antigravityReset=antigravityBlockReset(s.projectId)
-      return {path:s.path,blocked:blocked(s.projectId),antigravityReset,agents:{
-        ...Object.fromEntries(tokenAgents.map(a=>[a,blocked(s.projectId,a)])),antigravity:antigravityReset>0,
-      }}
+      const codexReset=blockedReset(s.projectId,'codex',now)
+      const claudeReset=blockedReset(s.projectId,'claude',now)
+      const antigravityReset=blockedReset(s.projectId,'antigravity',now)
+      return {
+        path:s.path,
+        blocked:codexReset>0,
+        antigravityReset,
+        resets:{codex:codexReset,claude:claudeReset,antigravity:antigravityReset},
+        agents:{claude:claudeReset>0,antigravity:antigravityReset>0},
+      }
     })})
+  }
+  function normalizeAccountReading(reading) {
+    const at = reading?.at ?? Date.now()
+    if (reading?.windows && typeof reading.windows === 'object') {
+      return Object.fromEntries(Object.entries(reading.windows).map(([key, win]) => [
+        key, { ...win, key, minutes: win.minutes ?? (key === '5h' ? 300 : 10080), at },
+      ]))
+    }
+    if (Number.isFinite(reading?.reset) && Number.isFinite(reading?.percent)) {
+      return { weekly: { key: 'weekly', minutes: 10080, reset: reading.reset, percent: reading.percent, at } }
+    }
+    return {}
   }
   async function refresh() {
     try {
@@ -115,19 +293,70 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
       if(truncated) throw Error('partial')
       spaces = workspaces.filter(s=>s.projectId && (!s.hostId || s.hostId==='local'))
       await updateOrcaUsage()
+      const now = Date.now()
       if(scanTokens) await Promise.all(tokenAgents.map(async a=>{
-        try {tokens[a]=await scanTokens(a,spaces,claudeWeek(),accountUsage.claude?.observedAt)}
-        catch {tokens[a]={used:{},reset:0,...tokens[a],error:'logs'}}
+        const windows = a === 'claude' ? claudeActiveWindows(now) : []
+        const byKey = {}
+        if (windows.length) {
+          for (const win of windows) {
+            try { byKey[win.key] = await scanTokens(a, spaces, win, accountUsage.claude?.observedAt) }
+            catch { byKey[win.key] = { used:{}, reset:0, ...(tokensByWindow[a]?.[win.key]), error:'logs' } }
+          }
+          tokensByWindow[a] = byKey
+          const weekWin = claudeWeek(now)
+          tokens[a] = (weekWin && byKey[weekWin.key]) || Object.values(byKey)[0] || { used:{}, reset:0 }
+        } else {
+          try {
+            const single = await scanTokens(a, spaces, claudeWeek(now), accountUsage.claude?.observedAt)
+            tokens[a] = single
+            tokensByWindow[a] = { weekly: single }
+          } catch {
+            tokens[a] = { used:{}, reset:0, ...tokens[a], error:'logs' }
+          }
+        }
       }))
       const events=await scan()
       error = ''
-      if(readAccount && Date.now()>=nextRead){
+      // Orca accounts.list가 이미 Codex 사용률을 보고하면 별도 codex.exe 실행 없이 바로 반영합니다.
+      const orcaCodexWindows = accountUsage.codex?.state === 'ok'
+        ? accountUsage.codex.windows.filter(w => w.reset && w.reset > Date.now() && !w.group)
+        : []
+      if (orcaCodexWindows.length) {
+        const at = accountUsage.codex.observedAt || Date.now()
+        const parsed = Object.fromEntries(orcaCodexWindows.map(win => {
+          const key = periodKey(win.minutes)
+          return [key, { key, minutes: win.minutes, reset: win.reset, percent: win.percent, at }]
+        }))
+        const nextWindows = { ...accountWindows }
+        let changed = false
+        for (const [key, win] of Object.entries(parsed)) {
+          const prev = accountWindows[key]
+          if (prev?.at === at && prev?.reset === win.reset && prev?.percent === win.percent) continue
+          nextWindows[key] = { ...recordAccount(prev, win, events, win.minutes * 60000, key), minutes: win.minutes }
+          changed = true
+        }
+        if (changed) {
+          accountWindows = nextWindows
+          if (nextWindows.weekly) account = nextWindows.weekly
+          await orca.storage.set('accountWindows', accountWindows)
+          if (account) await orca.storage.set('accountWindow', account)
+        }
+        codexError = ''
+        accountFailures = 0
+      } else if(readAccount && Date.now()>=nextRead){
         try {
-          const reading=await readAccount({configured:codexPath})
+          const reading=await readAccount()
           codexError=''
           accountFailures=0
-          account=recordAccount(account,reading,events)
-          await orca.storage.set('accountWindow',account)
+          const parsed = normalizeAccountReading(reading)
+          const nextWindows = { ...accountWindows }
+          for (const [key, win] of Object.entries(parsed)) {
+            nextWindows[key] = { ...recordAccount(accountWindows[key], win, events, win.minutes * 60000, key), minutes: win.minutes }
+          }
+          accountWindows = nextWindows
+          if (nextWindows.weekly) account = nextWindows.weekly
+          await orca.storage.set('accountWindows', accountWindows)
+          if (account) await orca.storage.set('accountWindow', account)
           nextRead=Date.now()+60000
         } catch(e) {
           // 실행 파일을 찾지 못한 경우는 단순 지연과 구분해 패널에 경로 설정을 안내합니다.
@@ -136,8 +365,25 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
           nextRead=Date.now()+accountRetryDelay(accountFailures)
         }
       }
-      if(readAccount && (!account || Date.now()-account.at>90000)) error=codexError || 'delayed'
-      sample = estimate(events,spaces,Date.now(),account)
+      const latestAt = Math.max(account?.at || 0, ...Object.values(accountWindows).map(w => w?.at || 0))
+      if(readAccount && !orcaCodexWindows.length && (!latestAt || Date.now()-latestAt>90000)) error=codexError || 'delayed'
+      const estimateNow = Date.now()
+      const nextSamples = {}
+      const discovered = new Map([['weekly', 10080]])
+      for (const [key, win] of Object.entries(accountWindows)) discovered.set(key, win.minutes ?? (key === '5h' ? 300 : 10080))
+      for (const event of events) {
+        if (event.limits) {
+          for (const [key, info] of Object.entries(event.limits)) {
+            if (info?.reset > estimateNow) discovered.set(key, info.minutes ?? (key === '5h' ? 300 : 10080))
+          }
+        }
+      }
+      for (const [key, minutes] of discovered) {
+        const est = estimate(events, spaces, estimateNow, accountWindows[key] ?? (key === 'weekly' ? account : null), minutes * 60000, key)
+        if (est.reset > estimateNow || key === 'weekly') nextSamples[key] = { ...est, minutes }
+      }
+      codexSamples = nextSamples
+      sample = nextSamples.weekly || { reset:0, account:null, used:{} }
       ready = true
       await enforce()
     } catch(e) { error = String(e.message || e); ready = false }
@@ -154,10 +400,12 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
     ]))
     limits = await orca.storage.get('limits') || {}
     account = await orca.storage.get('accountWindow')
+    const savedAccountWindows = await orca.storage.get('accountWindows')
+    accountWindows = savedAccountWindows && typeof savedAccountWindows === 'object' ? savedAccountWindows : {}
+    if (account && !accountWindows.weekly) accountWindows = { ...accountWindows, weekly: { ...account, minutes: 10080 } }
     shares = await orca.storage.get('tokenShares') || {}
+    windowLimits = await orca.storage.get('windowLimits') || {}
     antigravityWindows = await orca.storage.get('antigravityWindows') || {}
-    const savedPath = await orca.storage.get('codexPath')
-    codexPath = typeof savedPath === 'string' && savedPath ? savedPath : null
     await refresh()
     await updateStatusLabel()
   })
@@ -227,7 +475,12 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
     }
     // 이전 형식(문자열 상태)도 받아들입니다.
     if(typeof status==='string') status={state:status}
-    const base={installed:status.installed===true,file:status.file ?? null,...(status.reason ? {reason:status.reason} : {})}
+    const base={
+      installed:status.installed===true,
+      file:status.file ?? null,
+      ...(Array.isArray(status.files) ? {files:status.files} : {}),
+      ...(status.reason ? {reason:status.reason} : {}),
+    }
     if(status.state!=='ready' || agent!=='codex') return {...base,state:status.state}
     try {
       const review=await hookApproval.review()
@@ -298,29 +551,6 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
     hookReview=null
     return hookApproval.approve(reviewed)
   }))
-  orca.panels.handle('budget.codexPath',input=>serial(async()=>{
-    if(input && input.path!==undefined) {
-      const value=typeof input.path==='string' ? input.path.trim() : input.path
-      if(value===null || value==='') {
-        codexPath=null
-      } else {
-        if(typeof value!=='string') throw Error('codexPathInvalid')
-        let valid
-        try {valid=await checkCodexPath(value)} catch {throw Error('codexPathInvalid')}
-        codexPath=typeof valid==='string' && valid ? valid : value
-      }
-      await orca.storage.set('codexPath',codexPath)
-      // 다음 주기에 새 경로로 바로 사용률을 다시 읽습니다.
-      codexError=''
-      accountFailures=0
-      nextRead=0
-    }
-    try {
-      return {path:codexPath,resolved:await resolveCodex({configured:codexPath})}
-    } catch(e) {
-      return {path:codexPath,resolved:null,error:errorCode(e)}
-    }
-  }))
   orca.panels.handle('budget.focus',(input)=>serial(async()=>{
     if ((input?.language === 'ko' || input?.language === 'en') && input.language !== language) {
       await orca.storage.set('language', input.language)
@@ -353,6 +583,30 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
       const next={...shares,[agent]:{...shares[agent],[id]:limit}}
       await orca.storage.set('tokenShares',next);shares=next
     }
+    await enforce(); publish(); return snapshot()
+  }))
+  orca.panels.handle('budget.windowLimits',({id,agent,custom,windows})=>serial(async()=>{
+    if(!spaces.some(s=>s.projectId===id) || typeof custom!=='boolean') throw Error('invalidLimit')
+    checkAgent(agent)
+    const sanitized={}
+    if(custom) {
+      if(!windows || typeof windows!=='object' || Array.isArray(windows)) throw Error('invalidLimit')
+      const entries=Object.entries(windows)
+      if(entries.length>24) throw Error('invalidLimit')
+      for(const [key,rule] of entries) {
+        if(!key || key.length>80 || /[\u0000-\u001f\u007f]/.test(key) || !rule || typeof rule!=='object' ||
+          typeof rule.enabled!=='boolean' || !Number.isInteger(rule.limit) || rule.limit<1 || rule.limit>100) {
+          throw Error('invalidLimit')
+        }
+        sanitized[key]={enabled:rule.enabled,limit:rule.limit}
+      }
+    }
+    const agentRules={...(windowLimits[agent] || {})}
+    if(custom) agentRules[id]={custom:true,windows:sanitized}
+    else delete agentRules[id]
+    const next={...windowLimits,[agent]:agentRules}
+    await orca.storage.set('windowLimits',next)
+    windowLimits=next
     await enforce(); publish(); return snapshot()
   }))
 

@@ -14,7 +14,7 @@ test('ready hooks need no click and hide every registration and approval control
    'budget.installHooks':()=>{throw Error('must not register')},
  }})})
  for(const agent of ['codex','claude','antigravity']){
-   await view.select({label:'AI agent'},agent)
+   await view.select({label:'Project Budget tabs'},agent)
    assert.ok(view.find({text:'Hooks connected'}),agent)
    assert.ok(view.find({text:'Directly typed prompts are blocked at the limit.'}),agent)
    assert.ok(!view.find({text:'Register chat blocking hooks'}),agent)
@@ -33,7 +33,7 @@ test('a missing hook shows a top banner, registers only on press and re-checks a
    'budget.hookStatus':({agent})=>{calls.push('status:'+agent);return {state:states[agent]}},
    'budget.installHooks':({agent})=>{calls.push('register:'+agent);states[agent]='ready';return {registered:2,failed:0}},
  }})})
- await view.select({label:'AI agent'},'claude')
+ await view.select({label:'Project Budget tabs'},'claude')
  assert.ok(view.find({label:'Chat blocking hooks not registered'}))
  assert.ok(view.find({text:/reopen open chats or terminals/}))
  assert.deepEqual(calls,['status:codex','status:claude'])
@@ -42,7 +42,7 @@ test('a missing hook shows a top banner, registers only on press and re-checks a
  assert.ok(!view.find({text:'Register chat blocking hooks'}))
  assert.ok(!view.find({type:'Callout'}))
  assert.ok(view.find({text:'Hooks connected'}))
- await view.select({label:'AI agent'},'antigravity')
+ await view.select({label:'Project Budget tabs'},'antigravity')
  assert.ok(view.find({label:'Chat blocking hooks not registered'}))
  await view.unmount()
 })
@@ -155,14 +155,14 @@ test('entering a tab re-checks its hooks, so setup done elsewhere needs no click
    'budget.hookStatus':({agent})=>({state:states[agent]}),
  }})})
  assert.ok(view.find({label:'Chat blocking hooks not registered'}))
- await view.select({label:'AI agent'},'antigravity')
+ await view.select({label:'Project Budget tabs'},'antigravity')
  assert.ok(!view.find({label:'Chat blocking hooks not registered'}))
  // Registered from a terminal with setup-hooks.mjs while another tab was open.
  states.codex='ready'
- await view.select({label:'AI agent'},'codex')
+ await view.select({label:'Project Budget tabs'},'codex')
  assert.ok(!view.find({label:'Chat blocking hooks not registered'}))
  assert.ok(view.find({text:'Hooks connected'}))
- await view.select({label:'AI agent'},'claude')
+ await view.select({label:'Project Budget tabs'},'claude')
  assert.ok(view.find({label:'Chat blocking hooks not registered'}))
  await view.unmount()
 })
@@ -198,7 +198,7 @@ test('Antigravity settings are saved for the selected project',async()=>{
    assert.deepEqual(input,{agent:'antigravity',value:false})
    return {...budget,enabledAgents:{...budget.enabledAgents,antigravity:false}}
  }}})})
- await view.select({label:'AI agent'},'antigravity')
+ await view.select({label:'Project Budget tabs'},'antigravity')
  assert.ok(view.find({text:'4.7%'}))
  assert.ok(!view.find({type:'Card'})?.text.includes('tokens'))
  assert.equal(view.find({label:'Share of project limit used'})?.props.value,23.5)
@@ -208,7 +208,7 @@ test('Antigravity settings are saved for the selected project',async()=>{
  assert.deepEqual(saved,{agent:'antigravity',id:'p',limit:35})
  await view.toggle({label:'Enforce Antigravity limits'})
  assert.ok(view.find({text:'Tracking only'}))
- await view.select({label:'AI agent'},'claude')
+ await view.select({label:'Project Budget tabs'},'claude')
  assert.equal(view.find({label:'Enforce Claude Code limits'})?.props.checked,false)
  await view.unmount()
 })
@@ -219,7 +219,7 @@ test('Claude can set a percentage before the weekly reading',async()=>{
  const view=await mount(panel,{locale:'fr-FR',host:mockHost({requests:{
    'budget.focus':()=>({id:'p'}),'budget.get':()=>budget}})})
  assert.ok(!view.find({label:'Share of project limit used'}))
- await view.select({label:'AI agent'},'claude')
+ await view.select({label:'Project Budget tabs'},'claude')
  assert.ok(view.find({text:'Awaiting data'}))
  await view.toggle({label:'Budget settings'})
  assert.ok(!view.find({label:'Weekly tokens across all projects'}))
@@ -238,7 +238,7 @@ test('Claude uses one weekly percentage base for project, remaining and combined
    projects:[project('a',4.7),project('b',5.3)]}
  const view = await mount(panel,{locale:'en-US',host:mockHost({requests:{
    'budget.get':()=>budget,'budget.focus':()=>({id:'a'})}})})
- await view.select({label:'AI agent'},'claude')
+ await view.select({label:'Project Budget tabs'},'claude')
  assert.equal(view.find({type:'Heading'})?.text,'4.7%')
  const items = view.find({type:'KeyValue'})?.props.items as {label:string;value:string}[]
  assert.deepEqual(items.slice(0,3),[
@@ -261,7 +261,7 @@ test('saving a Claude percentage updates the project limit and Antigravity disti
      return budget
    }
  }})})
- await view.select({label:'AI agent'},'claude')
+ await view.select({label:'Project Budget tabs'},'claude')
  await view.toggle({label:'Budget settings'})
  await view.type({label:'Project share (%)'},'101%',{replace:true})
  assert.equal(view.find({text:'Save share'})?.props.disabled,true)
@@ -269,7 +269,7 @@ test('saving a Claude percentage updates the project limit and Antigravity disti
  await view.press({text:'Save share'})
  assert.equal(budget.projects[0].agents!.claude!.limit,35)
  assert.ok(view.find({text:'2%'}))
- await view.select({label:'AI agent'},'antigravity')
+ await view.select({label:'Project Budget tabs'},'antigravity')
  assert.ok(view.find({text:'No project allocation yet'}))
  assert.ok(view.find({text:'64%'}))
  await view.unmount()
@@ -282,12 +282,12 @@ test('Antigravity shows Orca quota without a project and Claude shows pending', 
  const view = await mount(panel,{locale:'en-US',host:mockHost({requests:{
    'budget.get':()=>budget,'budget.focus':()=>({id:null}),
  }})})
- await view.select({label:'AI agent'},'antigravity')
+ await view.select({label:'Project Budget tabs'},'antigravity')
  assert.equal(view.find({label:'Gemini Models · Weekly limit'})?.props.value,65)
  assert.ok(view.find({text:'65%'}))
  assert.ok(view.find({text:/Remaining 35%/}))
  assert.ok(view.find({label:'Enforce Antigravity limits'}))
- await view.select({label:'AI agent'},'claude')
+ await view.select({label:'Project Budget tabs'},'claude')
  assert.ok(view.find({text:'Waiting for Orca to report account usage.'}))
  assert.ok(view.find({label:'Enforce Claude Code limits'}))
  await view.unmount()
@@ -303,7 +303,7 @@ test('every agent shows the same sections in the same order',async()=>{
  const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{'budget.get':()=>budget,'budget.focus':()=>({id:'p'})}})})
  assert.equal(view.find({role:'status'})?.text,'Over limit · not blocking')
  for(const agent of ['codex','claude','antigravity']){
-   await view.select({label:'AI agent'},agent)
+   await view.select({label:'Project Budget tabs'},agent)
    const cards=view.findAll({type:'Card'})
    assert.equal(cards.length,2,agent)
    assert.equal(cards[1].props.title,'Account usage',agent)
@@ -313,6 +313,12 @@ test('every agent shows the same sections in the same order',async()=>{
    if(agent==='antigravity') assert.equal(projectReset?.value,new Date(reset+86400000).toLocaleString('en-US',
      {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}))
    assert.ok(view.find({label:'Budget settings'}),agent)
+   await view.toggle({label:'Budget settings'})
+   assert.ok(view.find({label:'Project share (%)'}),agent)
+   assert.ok(!view.find({label:'Account usage display'}),agent)
+   assert.ok(!view.find({label:'Codex executable (optional)'}),agent)
+   assert.ok(!view.find({text:'Remove all Project Budget hooks'}),agent)
+   await view.toggle({label:'Budget settings'})
  }
  await view.unmount()
 })
@@ -366,46 +372,25 @@ test('hook problems with the Codex executable or an Orca-managed home explain wh
    'budget.hookStatus':({agent})=>agent==='codex' ? {state:'unknown',installed:false,file:'f',reason:'codexMissing'}
      : {state:'missing',installed:false,file:null,reason:'orcaManagedHome'},
  }})})
- assert.ok(view.find({text:/Codex was not found on PATH/}))
+ assert.ok(view.find({text:'Could not detect a Codex installation. Open Codex in Orca, then check again.'}))
  assert.ok(!view.find({text:'Remove hooks'}))
- await view.select({label:'AI agent'},'claude')
+ await view.select({label:'Project Budget tabs'},'claude')
  assert.ok(view.find({text:/Project Budget does not change Orca-managed profiles/}))
  assert.ok(!view.find({text:'Register chat blocking hooks'}))
  await view.unmount()
 })
 
-test('Budget settings set the Codex executable and remove every hook without a selected project',async()=>{
+test('the Settings tab offers account display and hook cleanup without any path inputs',async()=>{
  const calls:string[]=[]
- let configured:string|null=null
- const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{
-   'budget.focus':()=>({id:null}),'budget.get':()=>emptyBudget(true),
+ const view=await mount(panel,{locale:'en-US',persisted:{plugin:{selectedAgent:'claude'}},host:mockHost({requests:{
+   'budget.focus':()=>({id:null}),'budget.get':()=>({...emptyBudget(true),connectedAgents:['claude']}),
    'budget.hookStatus':({agent})=>{calls.push('status:'+agent);return {state:'missing',installed:false,file:null}},
-   'budget.codexPath':input=>{
-     calls.push('path:'+JSON.stringify(input))
-     if(input?.path!==undefined){
-       if(input.path==='bad') throw Error('codexPathInvalid')
-       configured=input.path
-     }
-     return configured ? {path:configured,resolved:configured} : {path:null,resolved:null,error:'codexMissing'}
-   },
    'budget.removeHooks':input=>{calls.push('remove:'+JSON.stringify(input));return {removed:0,failed:0,revoked:0,trustLeft:0}},
  }})})
- assert.ok(!view.find({label:'Project share (%)'}))
- await view.toggle({label:'Budget settings'})
- assert.ok(!view.find({label:'Project share (%)'}))
- assert.ok(view.find({text:/Codex was not found on PATH/}))
- assert.equal(view.find({text:'Use PATH'})?.props.disabled,true)
- await view.type({label:'Codex executable (optional)'},'bad',{replace:true})
- await view.press({text:'Save path'})
- assert.ok(view.find({text:/The Codex executable is not valid/}))
- await view.type({label:'Codex executable (optional)'},'/opt/codex/bin/codex',{replace:true})
- await view.press({text:'Save path'})
- assert.ok(view.find({text:'Using: /opt/codex/bin/codex'}))
- assert.ok(view.find({text:'Codex executable saved.'}))
- await view.press({text:'Use PATH'})
- assert.ok(view.find({text:'Codex executable cleared. PATH is used.'}))
- assert.deepEqual(calls.filter(call=>call.startsWith('path:')),
-   ['path:{}','path:{"path":"bad"}','path:{"path":"/opt/codex/bin/codex"}','path:{"path":null}'])
+ await view.select({label:'Project Budget tabs'},'settings')
+ assert.ok(view.find({label:'Account usage display'}))
+ assert.ok(!view.find({type:'Input'}))
+ assert.ok(!view.find({label:'Enforce Claude Code limits'}))
  calls.length=0
  await view.press({text:'Remove all Project Budget hooks'})
  assert.ok(view.find({text:/Remove the Project Budget hooks for every agent\?/}))
@@ -414,6 +399,25 @@ test('Budget settings set the Codex executable and remove every hook without a s
  assert.deepEqual(calls.slice(1).sort(),['status:antigravity','status:claude','status:codex'])
  assert.ok(view.find({text:'No Project Budget hooks were left to remove.'}))
  assert.deepEqual(view.errors,[])
+ await view.unmount()
+})
+
+test('the Settings tab keeps global edits when the focused workspace changes',async()=>{
+ let focused='a'
+ const project={name:'Project',used:0,limit:20,blocked:false}
+ const budget:Budget={...emptyBudget(true),projects:[{...project,id:'a'},{...project,id:'b'}]}
+ const view=await mount(panel,{locale:'ko-KR',persisted:{plugin:{settingsOpen:true}},host:mockHost({requests:{
+   'budget.get':()=>budget,
+   'budget.focus':()=>({id:focused}),
+ }})})
+ assert.ok(!view.find({label:'프로젝트'}))
+ await view.select({label:'계정 사용량 표시 방식'},'remaining')
+ focused='b'
+ await view.emit('workspace.changed',{context:null})
+ assert.equal(view.find({label:'계정 사용량 표시 방식'})?.props.value,'remaining')
+ await view.select({label:'Project Budget 탭'},'codex')
+ assert.equal(view.find({label:'프로젝트'})?.props.value,'b')
+ assert.ok(!view.find({label:'계정 사용량 표시 방식'}))
  await view.unmount()
 })
 
@@ -436,8 +440,117 @@ test('approvals left after removal show only the approval guidance',async()=>{
  }})})
  await view.press({text:'Remove hooks'})
  await view.press({text:'Remove'})
- assert.ok(view.find({text:/Could not remove 2 Codex hook approval\(s\)\. Fix the Codex executable setting/}))
+ assert.ok(view.find({text:/Could not remove 2 Codex hook approval\(s\)\. Open Codex in Orca/}))
  assert.ok(!view.find({text:/Some hook settings could not be updated/}))
  assert.notEqual(view.find({text:/Removed Project Budget hooks from 1/})?.props.tone,'success')
+ await view.unmount()
+})
+
+test('shows only connected agent tabs and handles empty connected list cleanly',async()=>{
+ const calls:string[]=[]
+ const claudeOnly:Budget={...emptyBudget(true),connectedAgents:['claude']}
+ const view=await mount(panel,{locale:'en-US',persisted:{plugin:{selectedAgent:'codex'}},host:mockHost({requests:{
+   'budget.focus':()=>({id:null}),'budget.get':()=>claudeOnly,
+   'budget.hookStatus':({agent})=>{calls.push(agent);return {state:'ready'}},
+ }})})
+ const tabs=view.findAll({type:'Tab'}).map(tab=>tab.props.label)
+ assert.deepEqual(tabs,['Claude Code','Settings'])
+ assert.ok(calls.includes('claude'))
+ await view.unmount()
+
+ const noneView=await mount(panel,{locale:'en-US',host:mockHost({requests:{
+   'budget.focus':()=>({id:null}),'budget.get':()=>({...emptyBudget(true),connectedAgents:[]}),
+   'budget.hookStatus':()=>({state:'missing'}),
+ }})})
+ assert.ok(noneView.find({type:'EmptyState',label:'No connected AI agents'}))
+ assert.deepEqual(noneView.findAll({type:'Tab'}).map(tab=>tab.props.label),['Overview','Settings'])
+ await noneView.select({label:'Project Budget tabs'},'settings')
+ assert.ok(noneView.find({label:'Account usage display'}))
+ assert.ok(noneView.find({text:'Remove all Project Budget hooks'}))
+ assert.ok(!noneView.find({type:'Input'}))
+ assert.ok(!noneView.find({type:'EmptyState',label:'No connected AI agents'}))
+ await noneView.unmount()
+})
+
+test('lets users enable per-window custom limits for 5-hour and weekly quotas',async()=>{
+ const reset5h=Date.now()+3600000, resetWeek=Date.now()+86400000
+ let savedInput:unknown
+ let budget:Budget={
+   enabledAgents:{codex:true,claude:true,antigravity:true},
+   connectedAgents:['claude'],
+   ready:true,error:'',reset:0,account:null,
+   accountUsage:{claude:{state:'ok',windows:[
+     {percent:40,minutes:300,reset:reset5h,group:null},
+     {percent:10,minutes:10080,reset:resetWeek,group:null},
+   ]}},
+   projects:[{
+     id:'p',name:'Alpha',used:0,limit:20,blocked:false,
+     agents:{claude:{used:5,reset:resetWeek,limit:20,blocked:false,error:''}},
+     windows:{claude:[
+       {key:'5h',minutes:300,group:null,used:30,limit:20,enabled:false,blocked:false,reset:reset5h},
+       {key:'weekly',minutes:10080,group:null,used:5,limit:20,enabled:true,blocked:false,reset:resetWeek},
+     ]},
+     customLimits:{claude:false},
+   }],
+ }
+ const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{
+   'budget.focus':()=>({id:'p'}),
+   'budget.get':()=>budget,
+   'budget.hookStatus':()=>({state:'ready'}),
+   'budget.windowLimits':input=>{
+     savedInput=input
+     budget={
+       ...budget,
+       projects:[{
+         ...budget.projects[0],
+         customLimits:{claude:input.custom},
+         windows:{claude:[
+           {key:'5h',minutes:300,group:null,used:30,limit:input.windows?.['5h']?.limit ?? 20,
+             enabled:input.custom ? input.windows?.['5h']?.enabled ?? false : false,blocked:input.custom,reset:reset5h},
+           {key:'weekly',minutes:10080,group:null,used:5,limit:input.windows?.weekly?.limit ?? 20,
+             enabled:input.custom ? input.windows?.weekly?.enabled ?? true : true,blocked:false,reset:resetWeek},
+         ]},
+       }],
+     }
+     return budget
+   },
+ }})})
+ assert.ok(view.find({text:'Quota limits'}))
+ assert.ok(view.find({text:/Not enforced/}))
+ await view.toggle({label:'Budget settings'})
+ await view.toggle({label:'Customize limits per window'})
+ await view.toggle({type:'Switch',label:'5-hour limit'})
+ await view.type({label:'5-hour limit (%)'},'25',{replace:true})
+ await view.press({text:'Save limit rules'})
+ assert.deepEqual(savedInput,{
+   id:'p',agent:'claude',custom:true,
+   windows:{'5h':{enabled:true,limit:25},weekly:{enabled:true,limit:20}},
+ })
+ assert.ok(view.find({text:'Limit rules saved.'}))
+ assert.ok(view.find({role:'status',text:'Limit reached'}))
+ await view.toggle({label:'Customize limits per window'})
+ assert.deepEqual(savedInput,{id:'p',agent:'claude',custom:false})
+ assert.ok(view.find({text:'Using default weekly limit.'}))
+ await view.unmount()
+})
+
+test('switches Account usage card between used and remaining quota display modes',async()=>{
+ const reset=Date.now()+86400000
+ const budget:Budget={
+   ...emptyBudget(true),
+   connectedAgents:['antigravity'],
+   accountUsage:{antigravity:{state:'ok',windows:[{percent:65,minutes:10080,reset,group:'Gemini Models'}]}},
+ }
+ const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{
+   'budget.focus':()=>({id:null}),'budget.get':()=>budget,'budget.hookStatus':()=>({state:'ready'}),
+ }})})
+ assert.equal(view.find({label:'Gemini Models · Weekly limit'})?.props.value,65)
+ assert.ok(view.find({text:/Remaining 35%/}))
+ await view.select({label:'Project Budget tabs'},'settings')
+ await view.select({label:'Account usage display'},'remaining')
+ assert.ok(!view.find({label:'Gemini Models · Weekly limit'}))
+ await view.select({label:'Project Budget tabs'},'antigravity')
+ assert.equal(view.find({label:'Gemini Models · Weekly limit'})?.props.value,35)
+ assert.ok(view.find({text:/Used 65%/}))
  await view.unmount()
 })

@@ -49,20 +49,26 @@ export function projectPercent(window, id) {
   return used == null ? null : Number(used.toFixed(10))
 }
 
+// 주간 한도는 기존 저장 키(gemini, claude-gpt, all)를 유지하고, 그 외 기간은 기간 접미사를 붙입니다.
+export function antigravityWindowKey(pool, minutes) {
+  if (minutes === 10080) return pool
+  return `${pool}:${minutes === 300 ? '5h' : `${minutes}m`}`
+}
+
 export function assignAntigravityUsage(previous, usage, invocations, spaces) {
   if (usage?.state !== 'ok' || !Number.isFinite(usage.observedAt)) return previous
   const at = usage.observedAt
   const roots = spaces.map(w => ({id:w.projectId, dir:normalize(w.path)})).sort((a,b) => b.dir.length - a.dir.length)
   let next = previous
   for (const window of usage.windows) {
-    if (window.minutes !== 10080 || !window.reset) continue
+    if (!Number.isFinite(window.minutes) || window.minutes <= 0 || !window.reset) continue
     const pool = window.group ? antigravityPool(window.group) : 'all'
     if (!pool) continue
-    const prior = previous[pool]
+    const key = antigravityWindowKey(pool, window.minutes)
+    const prior = previous[key]
     if (prior?.at >= at) continue
     const sameWindow = prior && Math.abs(prior.reset - window.reset) <= 2000
-    // Orca can adjust a reported percentage down while the same window is active.
-    // The project's accumulated usage expires when the provider window changes.
+    // Orca가 같은 창에서 사용률을 낮춰 보고할 수 있으므로, 프로젝트 누적치는 창이 바뀔 때만 초기화합니다.
     const projects = sameWindow ? {...prior.projects} : {}
     const delta = sameWindow ? window.percent - prior.percent : 0
     if (delta > 0) {
@@ -79,8 +85,8 @@ export function assignAntigravityUsage(previous, usage, invocations, spaces) {
       }
     }
     if (next === previous) next = {...previous}
-    next[pool] = {at, since:sameWindow && delta === 0 ? prior.since ?? prior.at : at,
-      reset:window.reset, percent:window.percent, projects}
+    next[key] = {at, since:sameWindow && delta === 0 ? prior.since ?? prior.at : at,
+      reset:window.reset, percent:window.percent, minutes:window.minutes, group:window.group ?? null, projects}
   }
   return next
 }

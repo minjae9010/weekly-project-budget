@@ -46,7 +46,8 @@ export function tokenScanner(roots={
   const cache=new Map()
   return async function scan(agent,spaces,window,observedAt=Date.now()){
     if(!window?.reset) return {used:{},reset:0,total:0}
-    const reset=window.reset, start=reset-week
+    const span=(Number.isFinite(window.minutes) && window.minutes>0 ? window.minutes*60000 : week)
+    const reset=window.reset, start=reset-span
     const paths=[]
     const root=roots[agent]
     await collect(root,paths,(_,name)=>name.endsWith('.jsonl'))
@@ -57,7 +58,8 @@ export function tokenScanner(roots={
     for(const file of paths){
       let info
       try {info=await stat(file)} catch(e){if(e.code==='ENOENT')continue;throw e}
-      if(info.mtimeMs<start)continue
+      // 짧은 창(5시간 등)을 스캔하더라도 주간 범위 캐시는 유지해 반복 파일 읽기를 방지합니다.
+      if(info.mtimeMs<Math.min(start, observedAt-week))continue
       active.add(file)
       let rec=cache.get(file)
       if(!rec || info.size<rec.offset || (rec.mtime!==info.mtimeMs && rec.size===info.size)){
@@ -67,6 +69,7 @@ export function tokenScanner(roots={
         await readUsage(file,rec,info.size)
         rec.size=info.size;rec.mtime=info.mtimeMs
       }
+      if(info.mtimeMs<start)continue
       for(const [id,m] of rec.messages){
         if(m.at<start || m.at>=reset || m.at>observedAt)continue
         const dir=m.cwd ? norm(m.cwd) : null

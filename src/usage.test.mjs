@@ -30,3 +30,20 @@ test('a confirmed usage drop clears project totals when the reset time stays the
  const next=recordAccount(low,{at:now+3,reset,percent:3},after)
  assert.deepEqual(estimate(after,workspaces,now+3,next).used,{b:3})
 })
+
+test('estimates 5-hour and weekly Codex windows independently from multi-limit snapshots',()=>{
+ const fiveHours=5*3600000
+ const reset5h=now+3600000, resetWeek=now+86400000
+ const samples=[
+   {cwd:base,at:now-10000,weight:0,reset:resetWeek,percent:10,
+     limits:{'5h':{reset:reset5h,percent:20,minutes:300},weekly:{reset:resetWeek,percent:10,minutes:10080}}},
+   {cwd:base,at:now-5000,weight:10,reset:resetWeek,percent:14,
+     limits:{'5h':{reset:reset5h,percent:35,minutes:300},weekly:{reset:resetWeek,percent:14,minutes:10080}}},
+ ]
+ const est5h=estimate(samples,workspaces,now,null,fiveHours,'5h')
+ const estWeek=estimate(samples,workspaces,now,null,7*86400000,'weekly')
+ assert.deepEqual(est5h.used,{a:15})
+ assert.equal(est5h.account,35)
+ assert.deepEqual(estWeek.used,{a:4})
+ assert.equal(estWeek.account,14)
+})

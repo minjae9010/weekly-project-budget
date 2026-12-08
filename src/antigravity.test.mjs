@@ -26,6 +26,24 @@ test('Antigravity splits observed deltas by model pool and starts fresh after re
   assert.deepEqual(assignAntigravityUsage(corrected,reading(0,5100,10000),events,spaces).gemini.projects,{})
 })
 
+test('Antigravity tracks 5-hour and weekly windows independently per model pool', () => {
+  const cwd = path.resolve('fixture')
+  const spaces = [{path:cwd,projectId:'p'}]
+  const reading = (weeklyPercent, fiveHourPercent, observedAt) => ({
+    state:'ok', observedAt,
+    windows:[
+      {percent:weeklyPercent, minutes:10080, reset:50000, group:'Gemini Models'},
+      {percent:fiveHourPercent, minutes:300, reset:5000, group:'Gemini Models'},
+    ],
+  })
+  const events = [{at:120,cwd,pool:'gemini'}]
+  const base = assignAntigravityUsage({}, reading(20, 10, 100), events, spaces)
+  const next = assignAntigravityUsage(base, reading(24, 30, 150), events, spaces)
+  assert.deepEqual(next.gemini.projects, {p:4})
+  assert.deepEqual(next['gemini:5h'].projects, {p:20})
+  assert.equal(next['gemini:5h'].minutes, 300)
+})
+
 test('Antigravity denies before model invocation and before tools with its event-specific outputs', () => {
   assert.deepEqual(denialOutput('antigravity','PreInvocation','budget reached'),{
     terminationBehavior:'terminate',injectSteps:[{errorMessage:{userMessage:'budget reached'}}],

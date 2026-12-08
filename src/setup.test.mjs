@@ -337,9 +337,7 @@ test('review propagates executable lookup errors and approval does not write wit
   const [{file}]=await installAgentHooks('codex',options)
   const directory=path.join(home,'.orca-project-budget')
   const {command}=await agentHookDefinition('codex',home)
-  for(const reason of ['codexMissing','codexPathInvalid']){
-    await assert.rejects(codexHookApproval({...options,withRpc:async()=>{throw Error(reason)}}).review(),{message:reason})
-  }
+  await assert.rejects(codexHookApproval({...options,withRpc:async()=>{throw Error('codexMissing')}}).review(),{message:'codexMissing'})
   const hooks=['userPromptSubmit','preToolUse'].map((eventName,index)=>({
     key:'hook-'+index,eventName,sourcePath:file,command,source:'user',handlerType:'command',
     enabled:true,isManaged:false,async:false,currentHash:'sha256:'+'1'.repeat(64),trustStatus:'untrusted',
@@ -361,7 +359,7 @@ test('CLI --remove is idempotent, scopes Codex homes and uses distinct error cod
   const cli=fileURLToPath(new URL('../setup-hooks.mjs',import.meta.url))
   const profile=path.join(home,'orca')
   const env={...process.env,HOME:home,USERPROFILE:home,ORCA_USER_DATA_PATH:profile}
-  for(const name of ['CODEX_HOME','CLAUDE_CONFIG_DIR','GEMINI_HOME','PROJECT_BUDGET_CODEX_PATH']) delete env[name]
+  for(const name of ['CODEX_HOME','CLAUDE_CONFIG_DIR','GEMINI_HOME']) delete env[name]
   const run=(...args)=>spawnSync(process.execPath,[cli,...args],{env,encoding:'utf8',timeout:10000,windowsHide:true})
   for(const args of [[],['--remove','--all','codex'],['--remove','claude','--codex-home',home],['--remove','--codex-bin','relative']]){
     const result=run(...args)

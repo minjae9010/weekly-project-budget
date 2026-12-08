@@ -6,44 +6,62 @@ const normalize = value => process.platform === 'win32' ? path.resolve(value).to
 
 // Session snapshots may round the same reset timestamp to adjacent seconds.
 const sameWindow = (a,b) => Math.abs(a-b)<=2000
+const periodKey = minutes => minutes === 10080 ? 'weekly' : minutes === 300 ? '5h' : `${minutes}m`
 
-export function recordAccount(previous, reading, events) {
-  let since=reading.reset-week, baseline=null
+// 이벤트에서 지정한 한도 창(5시간·주간 등)의 리셋 시각과 사용률을 꺼냅니다.
+function windowReading(event, windowKey) {
+  if (event.limits && Object.hasOwn(event.limits, windowKey)) return event.limits[windowKey]
+  if (windowKey === 'weekly') return { reset: event.reset || 0, percent: event.percent ?? null }
+  return { reset: 0, percent: null }
+}
+
+export function recordAccount(previous, reading, events, windowMs = week, windowKey = 'weekly') {
+  let since=reading.reset-windowMs, baseline=null
   if(previous && sameWindow(previous.reset,reading.reset)){
     since=previous.since; baseline=previous.baseline
     if(reading.percent<previous.percent){ since=reading.at; baseline=reading.percent }
-  } else if (!previous && events.some(e=>e.at>=since && e.at<=reading.at && sameWindow(e.reset,reading.reset) && e.percent>reading.percent+1)){
+  } else if (!previous && events.some(e=>{
+    const sample = windowReading(e, windowKey)
+    return e.at>=since && e.at<=reading.at && sameWindow(sample.reset,reading.reset) && sample.percent!=null && sample.percent>reading.percent+1
+  })){
     since=reading.at; baseline=reading.percent
   }
   return {...reading,since,baseline}
 }
 
-export function estimate(events, workspaces, now = Date.now(), account = null) {
+export function estimate(events, workspaces, now = Date.now(), account = null, windowMs = week, windowKey = 'weekly') {
   const paths = workspaces.filter(w => w.projectId && w.path).map(w => ({ id: w.projectId, path: normalize(w.path) })).sort((a,b) => b.path.length - a.path.length)
-  const ordered = events.filter(e => e.at <= now && e.at >= now - week).sort((a,b) => a.at - b.at)
+  const ordered = events.filter(e => e.at <= now && e.at >= now - windowMs).sort((a,b) => a.at - b.at)
   const live = account?.reset>now ? account : null
-  const last = live ?? ordered.findLast(e => e.reset > now && (!account || e.at>account.at))
-  if (!last) return { reset: 0, account: null, used: {} }
+  const lastEvent = live ? null : ordered.findLast(e => {
+    const sample = windowReading(e, windowKey)
+    return sample.reset > now && (!account || e.at>account.at)
+  })
+  const lastReset = live ? live.reset : lastEvent ? windowReading(lastEvent, windowKey).reset : 0
+  if (!lastReset) return { reset: 0, account: null, used: {} }
   const used = {}, pending = new Map(), byFolder = new Map()
   let previous = live?.baseline ?? null
   for (const e of ordered) {
-    if (e.at < (live?.since ?? last.reset-week) || (e.reset && !sameWindow(e.reset,last.reset))) continue
-    if (live && (e.at>live.at || (e.percent!=null && e.percent>live.percent))) continue
+    const sample = windowReading(e, windowKey)
+    if (e.at < (live?.since ?? lastReset-windowMs) || (sample.reset && !sameWindow(sample.reset,lastReset))) continue
+    if (live && (e.at>live.at || (sample.percent!=null && sample.percent>live.percent))) continue
     if (!byFolder.has(e.cwd)) {
       const dir = normalize(e.cwd)
       byFolder.set(e.cwd, paths.find(w => dir === w.path || dir.startsWith(w.path.endsWith(path.sep) ? w.path : w.path + path.sep))?.id || '')
     }
     const id = byFolder.get(e.cwd)
     if (e.weight > 0) pending.set(id, (pending.get(id) || 0) + e.weight)
-    if (e.percent == null || !e.reset) continue
-    if (previous === null) { previous = e.percent; pending.clear(); continue }
-    if (e.percent <= previous) continue
+    if (sample.percent == null || !sample.reset) continue
+    if (previous === null) { previous = sample.percent; pending.clear(); continue }
+    if (sample.percent <= previous) continue
     const weight = [...pending.values()].reduce((sum,n) => sum+n, 0)
-    for (const [project,n] of pending) if (project) used[project] = (used[project] || 0) + (e.percent-previous)*n/weight
+    if (weight > 0) {
+      for (const [project,n] of pending) if (project) used[project] = (used[project] || 0) + (sample.percent-previous)*n/weight
+    }
     pending.clear()
-    previous = e.percent
+    previous = sample.percent
   }
-  return { reset: last.reset, account: live?.percent ?? previous, used }
+  return { reset: lastReset, account: live?.percent ?? previous, used }
 }
 
 async function walk(dir, paths) {
@@ -85,8 +103,22 @@ async function readAdded(file, record, end, cutoff) {
               const delta = Number.isFinite(total) ? Math.max(0,total-(record.total ?? (total-(info.last_token_usage?.total_tokens || 0)))) : 0
               if (Number.isFinite(total)) record.total = total
               const limits = row.payload.rate_limits
-              const window = (!limits?.limit_id || limits.limit_id === 'codex') && [limits?.primary,limits?.secondary].find(w => w?.window_minutes === 10080 && Number.isFinite(w.used_percent))
-              if (at >= cutoff && (delta || window)) record.events.push({ at, cwd:record.cwd, weight:delta, reset:(window?.resets_at || 0)*1000, percent:window?.used_percent ?? null })
+              const parsed = {}
+              if (!limits?.limit_id || limits.limit_id === 'codex') {
+                for (const item of [limits?.primary, limits?.secondary]) {
+                  if (!item || !Number.isFinite(item.window_minutes) || item.window_minutes <= 0 || !Number.isFinite(item.used_percent)) continue
+                  parsed[periodKey(item.window_minutes)] = { reset: (item.resets_at || 0) * 1000, percent: item.used_percent, minutes: item.window_minutes }
+                }
+              }
+              const hasLimits = Object.keys(parsed).length > 0
+              const weekWindow = parsed.weekly
+              if (at >= cutoff && (delta || hasLimits)) {
+                record.events.push({
+                  at, cwd: record.cwd, weight: delta,
+                  reset: weekWindow?.reset || 0, percent: weekWindow?.percent ?? null,
+                  ...(hasLimits ? { limits: parsed } : {}),
+                })
+              }
             }
           }
         }

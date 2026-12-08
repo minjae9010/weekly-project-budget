@@ -37,7 +37,8 @@ export function reasonFor(policy, cwd, env, now = Date.now(), agent='codex') {
   const match = policy.spaces.map(s=>({...s, path:norm(s.path)}))
     .sort((a,b)=>b.path.length-a.path.length)
     .find(s=>here===s.path || here.startsWith(s.path.endsWith(path.sep)?s.path:s.path+path.sep))
-  const reset = agent === 'antigravity' ? match?.antigravityReset : agent === 'codex' ? policy.reset : policy.resets?.[agent]
+  const reset = match?.resets?.[agent] ??
+    (agent === 'antigravity' ? match?.antigravityReset : agent === 'codex' ? policy.reset : policy.resets?.[agent])
   if (reset > now && (agent === 'codex' ? match?.blocked : match?.agents?.[agent])) return denialMessage(policy.language)
 }
 function isOrca(env) {

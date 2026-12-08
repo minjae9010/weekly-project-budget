@@ -1,5 +1,5 @@
 import {assert, test} from 'orca/testing'
-import {accountUsageFrom} from './orca-account-usage.mjs'
+import {accountUsageFrom, connectedAgentsFrom} from './orca-account-usage.mjs'
 
 test('uses valid Orca windows, skips placeholder errors and deduplicates bucket summaries', () => {
   const now = 1000
@@ -27,4 +27,39 @@ test('uses valid Orca windows, skips placeholder errors and deduplicates bucket 
     {percent:12, minutes:300, reset:null, group:null},
     {percent:65, minutes:10080, reset:2000, group:null},
   ])
+})
+
+test('detects only connected agents from Orca accounts.list payload', () => {
+  assert.deepEqual(connectedAgentsFrom({
+    codex: {accounts: [], systemDefault: {hasAuth: false}},
+    claude: {accounts: []},
+    antigravity: {accounts: [], currentAccount: null},
+    rateLimits: {
+      codex: {status: 'unavailable'},
+      claude: {status: 'unavailable', error: 'Not signed in'},
+      antigravity: {status: 'unavailable'},
+    },
+  }), [])
+
+  assert.deepEqual(connectedAgentsFrom({
+    codex: {accounts: [], systemDefault: {hasAuth: true}},
+    claude: {accounts: []},
+    antigravity: {accounts: [], currentAccount: {email: 'user@example.com'}},
+    rateLimits: {
+      codex: {status: 'ok'},
+      claude: {status: 'error', error: 'Claude usage updates the next time Claude runs.'},
+      antigravity: {status: 'ok'},
+    },
+  }), ['codex', 'claude', 'antigravity'])
+
+  assert.deepEqual(connectedAgentsFrom({
+    codex: {accounts: []},
+    claude: {accounts: []},
+    antigravity: {accounts: []},
+    rateLimits: {
+      codex: {status: 'unavailable'},
+      claude: {status: 'ok', usageMetadata: {credentialSource: 'credentials-file'}},
+      antigravity: {status: 'unavailable'},
+    },
+  }), ['claude'])
 })
