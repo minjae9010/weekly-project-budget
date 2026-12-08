@@ -125,6 +125,8 @@ The command merges dedicated handlers into the selected settings files, copies a
 
 ## Settings & Clean Removal
 
+![Dedicated Settings tab and light theme with Remaining display](assets/screenshot-settings.png)
+
 Inside an agent tab, expand **Budget settings** to edit a project's default weekly share or set separate limits for each quota window.
 
 The separate **Settings** tab is available even when no agents are connected:

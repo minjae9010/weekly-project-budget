@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "weekly-project-budget",
   "name": "Project Budget",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "license": "MIT",
   "description": "Set weekly per-project quota budgets and automatic enforcement limits for Codex, Claude Code, and Antigravity. Track each local project's estimated share alongside account usage and stop launches, prompts, and tool calls at the limit.",
   "author": {
@@ -19,18 +19,23 @@
   "screenshots": [
     {
       "path": "assets/screenshot-overview.png",
-      "alt": "Side-by-side panels comparing a project within its weekly budget against one at its 20% limit, plus the Orca status bar.",
-      "caption": "Track each project's weekly share separately from account usage, with status bar visibility and blocking at the limit."
+      "alt": "Side-by-side panels comparing a project within its weekly budget against one at its 20% limit with enforcement on.",
+      "caption": "Track each project's weekly share separately from account usage, and block requests automatically at the limit."
     },
     {
       "path": "assets/screenshot-agents.png",
-      "alt": "Three Project Budget panels showing dedicated Codex, Claude Code, and Antigravity tabs with quota windows and resets.",
-      "caption": "Dedicated tabs for Codex, Claude Code, and Antigravity with independent shares, quota windows, and limit switches."
+      "alt": "Three Project Budget panels showing Codex, Claude Code with per-window quota limits, and Antigravity model pools.",
+      "caption": "Dedicated tabs for Codex, Claude Code, and Antigravity with per-window limits, quota pools, and reset schedules."
     },
     {
       "path": "assets/screenshot-hooks.png",
-      "alt": "Three-step native hook workflow: registering hooks in user settings, reviewing and approving Codex hooks, and connected status.",
+      "alt": "Three-step native hook workflow: registering hooks in user settings, reviewing Codex approvals, and connected status.",
       "caption": "Guided in-panel setup for optional native chat hooks, with transparent Codex approval and one-click removal."
+    },
+    {
+      "path": "assets/screenshot-settings.png",
+      "alt": "Dedicated Settings tab for Used or Remaining display and hook cleanup beside a light-theme Claude Code panel.",
+      "caption": "Switch between Used and Remaining quota display, remove all hooks cleanly, and match Orca's dark or light theme."
     }
   ],
   "engines": {
