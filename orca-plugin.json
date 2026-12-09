@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "weekly-project-budget",
   "name": "Project Budget",
-  "version": "0.9.1",
+  "version": "0.9.3",
   "license": "MIT",
   "description": "Set weekly per-project quota budgets and automatic enforcement limits for Codex, Claude Code, and Antigravity. Track each local project's estimated share alongside account usage and stop launches, prompts, and tool calls at the limit.",
   "author": {

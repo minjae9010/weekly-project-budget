@@ -271,7 +271,7 @@ test('saving a Claude percentage updates the project limit and Antigravity disti
  assert.ok(view.find({text:'2%'}))
  await view.select({label:'Project Budget tabs'},'antigravity')
  assert.ok(view.find({text:'No project allocation yet'}))
- assert.ok(view.find({text:'64%'}))
+ assert.ok(view.find({text:'64% used'}))
  await view.unmount()
 })
 
@@ -284,7 +284,7 @@ test('Antigravity shows Orca quota without a project and Claude shows pending', 
  }})})
  await view.select({label:'Project Budget tabs'},'antigravity')
  assert.equal(view.find({label:'Gemini Models · Weekly limit'})?.props.value,65)
- assert.ok(view.find({text:'65%'}))
+ assert.ok(view.find({text:'65% used'}))
  assert.ok(view.find({text:/Remaining 35%/}))
  assert.ok(view.find({label:'Enforce Antigravity limits'}))
  await view.select({label:'Project Budget tabs'},'claude')
@@ -315,7 +315,7 @@ test('every agent shows the same sections in the same order',async()=>{
    assert.ok(view.find({label:'Budget settings'}),agent)
    await view.toggle({label:'Budget settings'})
    assert.ok(view.find({label:'Project share (%)'}),agent)
-   assert.ok(!view.find({label:'Account usage display'}),agent)
+   assert.ok(!view.find({label:'Usage display'}),agent)
    assert.ok(!view.find({label:'Codex executable (optional)'}),agent)
    assert.ok(!view.find({text:'Remove all Project Budget hooks'}),agent)
    await view.toggle({label:'Budget settings'})
@@ -388,7 +388,7 @@ test('the Settings tab offers account display and hook cleanup without any path 
    'budget.removeHooks':input=>{calls.push('remove:'+JSON.stringify(input));return {removed:0,failed:0,revoked:0,trustLeft:0}},
  }})})
  await view.select({label:'Project Budget tabs'},'settings')
- assert.ok(view.find({label:'Account usage display'}))
+ assert.ok(view.find({label:'Usage display'}))
  assert.ok(!view.find({type:'Input'}))
  assert.ok(!view.find({label:'Enforce Claude Code limits'}))
  calls.length=0
@@ -411,13 +411,13 @@ test('the Settings tab keeps global edits when the focused workspace changes',as
    'budget.focus':()=>({id:focused}),
  }})})
  assert.ok(!view.find({label:'프로젝트'}))
- await view.select({label:'계정 사용량 표시 방식'},'remaining')
+ await view.select({label:'사용량 표시 방식'},'remaining')
  focused='b'
  await view.emit('workspace.changed',{context:null})
- assert.equal(view.find({label:'계정 사용량 표시 방식'})?.props.value,'remaining')
+ assert.equal(view.find({label:'사용량 표시 방식'})?.props.value,'remaining')
  await view.select({label:'Project Budget 탭'},'codex')
  assert.equal(view.find({label:'프로젝트'})?.props.value,'b')
- assert.ok(!view.find({label:'계정 사용량 표시 방식'}))
+ assert.ok(!view.find({label:'사용량 표시 방식'}))
  await view.unmount()
 })
 
@@ -465,7 +465,7 @@ test('shows only connected agent tabs and handles empty connected list cleanly',
  assert.ok(noneView.find({type:'EmptyState',label:'No connected AI agents'}))
  assert.deepEqual(noneView.findAll({type:'Tab'}).map(tab=>tab.props.label),['Overview','Settings'])
  await noneView.select({label:'Project Budget tabs'},'settings')
- assert.ok(noneView.find({label:'Account usage display'}))
+ assert.ok(noneView.find({label:'Usage display'}))
  assert.ok(noneView.find({text:'Remove all Project Budget hooks'}))
  assert.ok(!noneView.find({type:'Input'}))
  assert.ok(!noneView.find({type:'EmptyState',label:'No connected AI agents'}))
@@ -547,10 +547,29 @@ test('switches Account usage card between used and remaining quota display modes
  assert.equal(view.find({label:'Gemini Models · Weekly limit'})?.props.value,65)
  assert.ok(view.find({text:/Remaining 35%/}))
  await view.select({label:'Project Budget tabs'},'settings')
- await view.select({label:'Account usage display'},'remaining')
+ await view.select({label:'Usage display'},'remaining')
  assert.ok(!view.find({label:'Gemini Models · Weekly limit'}))
  await view.select({label:'Project Budget tabs'},'antigravity')
  assert.equal(view.find({label:'Gemini Models · Weekly limit'})?.props.value,35)
  assert.ok(view.find({text:/Used 65%/}))
+ await view.unmount()
+})
+test('the usage display setting also switches the project card between used and remaining',async()=>{
+ const reset=Date.now()+86400000
+ const budget:Budget={...emptyBudget(true),connectedAgents:['codex'],reset,account:79,
+   projects:[{id:'p',name:'Project',used:8.75,limit:20,blocked:false}]}
+ const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{
+   'budget.focus':()=>({id:'p'}),'budget.get':()=>budget,'budget.hookStatus':()=>({state:'ready'}),
+ }})})
+ assert.ok(view.find({text:'8.75%'}))
+ assert.ok(view.find({label:'Share of project limit used'}))
+ await view.select({label:'Project Budget tabs'},'settings')
+ await view.select({label:'Usage display'},'remaining')
+ await view.select({label:'Project Budget tabs'},'codex')
+ assert.ok(view.find({text:'11.25%'}))
+ assert.ok(view.find({text:'/ 20% left'}))
+ assert.equal(view.find({label:'Share of project limit remaining'})?.props.value,56.25)
+ assert.ok(view.find({text:'21% left'}))
+ assert.deepEqual(view.errors,[])
  await view.unmount()
 })

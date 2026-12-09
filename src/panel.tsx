@@ -281,7 +281,7 @@ function AccountCard({usage, locale, percent, mode}: {
       return <Stack key={index} gap="xs">
         <Row justify="between" gap="sm">
           <Text size="sm" weight="medium" truncate>{label}</Text>
-          <Text size="sm" weight="semibold">{percent(primaryValue)}</Text>
+          <Text size="sm" weight="semibold">{percent(primaryValue)} {showRemaining ? t.remainingTag : t.usedTag}</Text>
         </Row>
         <Progress label={label} labelHidden value={primaryValue}/>
         <Text size="xs" muted>
@@ -355,6 +355,9 @@ export default function Panel() {
   )
   const working = read(busy), feedback = read(notice)
   const displayMode: AccountDisplayMode = read(accountDisplay) === 'remaining' ? 'remaining' : 'used'
+  const showRemaining = displayMode === 'remaining'
+  const projectRemaining = weeklyShare === null ? null : Math.max(0, cap - weeklyShare)
+  const headline = showRemaining ? projectRemaining : weeklyShare
   const registration = read(hookResult)[agent]
   const review = read(codexReview), approval = read(codexApproval)
   const hooks = read(hookStatus)[agent]
@@ -367,18 +370,22 @@ export default function Panel() {
       <Badge tone={tone}>{status}</Badge>
     </Row>
     <Row gap="xs" align="end">
-      <Heading level={1}>{weeklyShare === null ? '—' : percent(weeklyShare)}</Heading>
-      <Text size="sm" muted>/ {percent(cap)}</Text>
+      <Heading level={1}>{headline === null ? '—' : percent(headline)}</Heading>
+      <Text size="sm" muted>/ {percent(cap)}{showRemaining ? ' ' + t.remainingTag : ''}</Text>
     </Row>
-    {weeklyShare !== null
-      ? <Progress label={t.progress} labelHidden value={Math.min(100, 100 * weeklyShare / cap)}/>
+    {headline !== null
+      ? <Progress label={showRemaining ? t.progressRemaining : t.progress} labelHidden
+          value={Math.min(100, 100 * headline / cap)}/>
       : null}
     <Text size="xs" muted>{measured ? basis
       : antigravity ? (awaitingAllocation ? t.antigravityPending : t.noQuota) : codex ? t.noQuota : t.claudePending}</Text>
     <KeyValue items={[
       {label: t.allocated, value: percent(cap)},
-      {label: t.remaining, value: weeklyShare === null ? '—' : percent(Math.max(0, cap - weeklyShare)),
-        ...(over ? {tone: 'danger' as const} : {})},
+      showRemaining
+        ? {label: t.usedQuota, value: weeklyShare === null ? '—' : percent(weeklyShare),
+            ...(over ? {tone: 'danger' as const} : {})}
+        : {label: t.remaining, value: projectRemaining === null ? '—' : percent(projectRemaining),
+            ...(over ? {tone: 'danger' as const} : {})},
       ...(claude ? [{label: t.allProjects, value: allProjectsShare === null ? '—' : percent(allProjectsShare)}] : []),
       ...(reset ? [{label: t.reset, value: resetLabel(reset, locale)}] : []),
     ]}/>

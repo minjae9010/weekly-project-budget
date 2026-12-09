@@ -42,11 +42,26 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
   let hookReview = null
   let language = Intl.DateTimeFormat().resolvedOptions().locale.startsWith('ko') ? 'ko' : 'en'
   orca.commands.register('budget.open', async (_args, {signal}) => {
+    const started = Date.now()
     try {
       await openBudgetPanel({signal})
+      orca.log(`Opened Project Budget in ${Date.now() - started}ms`)
     } catch (error) {
-      if (signal.aborted) return
-      orca.log(`Could not open Project Budget: ${errorCode(error)}`)
+      if (signal.aborted) {
+        orca.log(`Opening Project Budget was cancelled after ${Date.now() - started}ms`)
+        return
+      }
+      // 실패 원인을 진단할 수 있도록 하위 프로세스 오류 정보(코드·시그널·종료 코드·stderr 앞부분)를 함께 남깁니다.
+      const cause = error?.cause
+      const detail = cause ? [
+        cause.code != null ? `code=${cause.code}` : '',
+        cause.signal ? `signal=${cause.signal}` : '',
+        cause.killed ? 'killed' : '',
+        typeof cause.stderr === 'string' && cause.stderr.trim() ? `stderr=${cause.stderr.trim().slice(0, 300)}` : '',
+        typeof cause.stdout === 'string' && cause.stdout.trim() ? `stdout=${cause.stdout.trim().slice(0, 300)}` : '',
+        cause.path ? `path=${cause.path}` : '',
+      ].filter(Boolean).join(' ') : ''
+      orca.log(`Could not open Project Budget: ${errorCode(error)}${detail ? ` (${detail})` : ''}`)
       return language === 'ko'
         ? '예산 패널을 열 수 없습니다. 워크스페이스를 연 뒤 오른쪽 사이드바에서 Project Budget을 선택하세요.'
         : 'Could not open the budget panel. Open a workspace and select Project Budget in the right sidebar.'

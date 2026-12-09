@@ -131,7 +131,7 @@ Inside an agent tab, expand **Budget settings** to edit a project's default week
 
 The separate **Settings** tab is available even when no agents are connected:
 
-1. **Account usage display** — Switch all **Account usage** cards between **Used (%)** and **Remaining (%)**.
+1. **Usage display** — Switch the project card and all **Account usage** cards between **Used (%)** and **Remaining (%)**.
 2. **Remove all Project Budget hooks** — Cleanly remove all handlers before uninstalling the plugin.
 
 ### Removing hooks before uninstalling
