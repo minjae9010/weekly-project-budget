@@ -1,5 +1,8 @@
-import {createHash} from 'node:crypto'
-import {localOrca,profilePath} from './guard.mjs'
+import {createHash,randomUUID} from 'node:crypto'
+import {createConnection} from 'node:net'
+import {lstat,readFile} from 'node:fs/promises'
+import path from 'node:path'
+import {profilePath} from './guard.mjs'
 export {profilePath}
 
 const pendingMessage = 'Claude usage updates the next time Claude runs.'
@@ -83,10 +86,72 @@ export function accountKeysFrom(result) {
   return keys
 }
 
+// This credential is restricted to one read-only account snapshot. Keep the
+// operation and parameters fixed, with no general RPC client or hook access.
+async function listAccounts() {
+  const file = path.join(profilePath(), 'orca-runtime.json')
+  if (process.platform !== 'win32') {
+    const entry = await lstat(file)
+    if (!entry.isFile() || entry.uid !== process.getuid() || (entry.mode & 0o077) !== 0) throw Error('Untrusted Orca metadata')
+  }
+  const metadata = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''))
+  const kind = process.platform === 'win32' ? 'named-pipe' : 'unix'
+  const endpoint = metadata.transports?.find(transport => transport.kind === kind)?.endpoint
+  if (typeof endpoint !== 'string' || typeof metadata.authToken !== 'string' || !metadata.authToken) {
+    throw Error('Local Orca connection is unavailable')
+  }
+  if (kind === 'named-pipe') {
+    if (!/^\\\\\.\\pipe\\orca[-_.]/i.test(endpoint)) throw Error('Orca endpoint is not a local pipe')
+  } else {
+    if (!path.isAbsolute(endpoint)) throw Error('Orca socket path is not absolute')
+    const [socket, folder] = await Promise.all([lstat(endpoint), lstat(path.dirname(endpoint))])
+    if (!socket.isSocket() || !folder.isDirectory() || socket.uid !== process.getuid() ||
+        folder.uid !== process.getuid() || (folder.mode & 0o077) !== 0) throw Error('Untrusted Orca socket')
+  }
+
+  return new Promise((resolve, reject) => {
+    const id = randomUUID()
+    const socket = createConnection(endpoint)
+    let pending = ''
+    function fail() {
+      reject(Error('Orca request failed'))
+      socket.destroy()
+    }
+    const timeout = setTimeout(fail, 4000)
+    socket.setEncoding('utf8')
+    socket.once('connect', () => socket.write(JSON.stringify({
+      id, authToken: metadata.authToken, method: 'accounts.list', params: {refreshUsage: false},
+    }) + '\n'))
+    socket.once('error', fail)
+    socket.once('close', () => {
+      clearTimeout(timeout)
+      reject(Error('Orca closed the connection'))
+    })
+    socket.on('data', chunk => {
+      pending += chunk
+      if (pending.length > 4 * 1024 * 1024) return fail()
+      for (let newline; (newline = pending.indexOf('\n')) !== -1;) {
+        const line = pending.slice(0, newline).trim()
+        pending = pending.slice(newline + 1)
+        if (!line) continue
+        try {
+          const response = JSON.parse(line)
+          if (response.id !== id) continue
+          if (!response.ok || !response.result?.rateLimits ||
+              (response._meta?.runtimeId && response._meta.runtimeId !== metadata.runtimeId)) return fail()
+          resolve(response.result)
+          socket.destroy()
+          return
+        } catch {
+          return fail()
+        }
+      }
+    })
+  })
+}
+
 export async function readOrcaAccountUsage() {
-  const call=await localOrca()
-  const result=await call('accounts.list',{refreshUsage:false})
-  if (!result.rateLimits) throw Error('Orca account usage is unavailable')
+  const result=await listAccounts()
   return {
     ...accountUsageFrom(result.rateLimits),
     codex: parseProviderUsage(result.rateLimits.codex, 'codex', Date.now()),

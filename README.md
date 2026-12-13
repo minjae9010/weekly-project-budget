@@ -52,6 +52,8 @@ Out of the box, Orca hooks block new launches, Orca-sent prompts (such as orches
 3. For **Codex**, review the displayed hooks in the panel and click **Approve shown hooks** (or approve them via `/hooks` in a Codex terminal using the same Codex home).
 4. Reopen any already-open chats or terminals so the agent loads the updated hooks.
 
+**Upgrading to 0.9.5** — Register the updated hooks again, review the three Codex hooks and reopen existing sessions. The new policy omits the flag that older Codex hooks used to interrupt sessions. Those hooks stop enforcing Codex limits once the new policy takes effect. The panel needs an external Codex CLI to review approvals. If it cannot find one, use `/hooks` in the matching Codex session.
+
 ![Guided native hook setup and Codex approval](assets/screenshot-hooks.png)
 
 ---
@@ -64,7 +66,7 @@ Each agent tab displays two separate cards: **This project this week** (the sele
 
 | Agent | Weekly Quota Source | How Project Share Is Estimated | Reset Schedule |
 | --- | --- | --- | --- |
-| **Codex** | Active local default account rate limits via `codex app-server` | Estimates each project's share of account usage changes, weighted by local session tokens. Polls roughly once per minute and handles manual resets. | Provider weekly reset |
+| **Codex** | Orca's cached account limits, with a local `codex app-server` fallback | Estimates each project's share of account usage changes, weighted by local session tokens. Polls roughly once per minute and handles manual resets. | Provider weekly reset |
 | **Claude Code** | Weekly account allowance reported by Orca | Weights Orca's reported weekly usage by the project's share of observed local Claude session tokens in that window. Also displays an **All local projects** total. | Provider weekly reset (plus 5-hour window in Account usage) |
 | **Antigravity** | Weekly quota per model group reported by Orca | Estimates project shares of quota increases observed after installing Antigravity hooks, weighted by completed local model invocations. Enforces against each recognized weekly model group and displays the highest share. | Provider weekly reset per model group |
 
@@ -86,7 +88,7 @@ Each agent tab displays two separate cards: **This project this week** (the sele
 | Prompts sent by Orca (e.g. orchestration dispatches) | Blocked at limit | Blocked at limit |
 | Claude Code tool calls in local Orca terminals | Blocked at limit | Blocked at limit |
 | Prompts & tool calls typed directly in chat / terminal | Not blocked | Blocked at limit *(in runtimes that load hooks)* |
-| Automatic Codex Goal turns | Not blocked | Active Goal marked `blocked` before a verified chat or CLI interruption or at turn end on supported local Codex profiles |
+| Automatic Codex Goal turns | Not blocked | Active Goal marked `blocked` at turn end on supported local Codex profiles |
 
 The worker refreshes local workspace activity about every 5 seconds. An already-running request can finish before the next check.
 
@@ -94,17 +96,13 @@ The Claude Code native `PreToolUse` hook denies the over-budget tool and tells C
 
 Antigravity checks the policy before and after each model invocation. If the limit is reached during a response, the post-invocation hook records usage and requests termination. Tool requests remain subject to the separate tool guard.
 
-A denied Codex tool can trigger another model request. In a local Orca chat, Project Budget checks that the Orca session, Codex thread and running turn all match, rechecks the policy and requests cancellation of that exact turn.
-
-For interactive Codex CLI sessions in a local Orca terminal, the hook verifies the workspace, pane, terminal instance, foreground process and running CLI turn. It checks the turn and budget again after handling the Goal, then sends one Esc to that terminal. Codex stays open for the next prompt. Parallel tool calls share a turn lock.
-
-If the hook cannot verify the target or deliver the interruption, it denies the tool and asks Codex to end the turn. Another model request is still possible. This can happen with a noninteractive command, a remote terminal, an older Orca version or missing session records.
+In Orca chats and interactive terminals, the native Codex hooks block over-budget prompts at `UserPromptSubmit` and deny tool calls at `PreToolUse`. The denial asks Codex to end the turn and avoid retries. Codex can still make a follow-up model request. Project Budget does not cancel Orca sessions, read chat history for enforcement or send terminal input.
 
 ### Codex Goals
 
-Automatic Goal turns can start without a user prompt. The tool guard checks for an active Goal before interrupting a verified chat or CLI turn because an interrupted turn can skip `Stop`. The `Stop` hook also checks the Goal at normal turn end. Both use the local Codex app server to verify the thread and working directory before marking an active Goal as `blocked`. The first turn can still consume quota. The tool guard lets Codex record a blocked or paused Goal. Resume the Goal manually after the limit resets or you raise it.
+Automatic Goal turns can start without a user prompt. At turn end the `Stop` hook returns `continue: false` when the project is over budget. With an external Codex CLI available, it also uses the local Codex app server to verify the thread and working directory, recheck the budget and mark an active Goal as `blocked`. The tool guard allows Codex to mark a Goal blocked or paused.
 
-If you previously registered two Codex hooks, register them again, review and approve the updated hooks, then reopen the chat or terminal. Pause an already looping Goal manually. If Codex cannot confirm the status change, the hook warns you to pause the Goal.
+If the hook cannot confirm the status change, pause the Goal manually. Resume it when you raise the limit or the budget resets.
 
 ### Where native hooks are written
 
@@ -169,7 +167,7 @@ Removal:
 - Reverts Codex `hooks.state` approvals recorded by the panel in `~/.orca-project-budget/codex-trust.json` *(approvals you granted manually with `/hooks` remain under Codex's control)*.
 - Removes an unused guard only after older agent processes exit and both its contents and filename hash have been verified. Modified scripts, manually referenced commands and legacy launchers are preserved. A pending removal timestamp in `~/.orca-project-budget` lets the worker retry after a restart.
 
-> **Tip:** Remove hooks **before** uninstalling the plugin. Close older sessions and let the worker finish cleanup before uninstalling. If Codex was unavailable and hook approvals remain, open Codex in Orca and try removing the hooks again. Review any remaining custom scripts before deleting the folder.
+> **Tip:** Remove hooks **before** uninstalling the plugin. Close older sessions and let the worker finish cleanup before uninstalling. If Codex was unavailable and hook approvals remain, make the external Codex CLI available on `PATH` and try removing the hooks again. Review any remaining custom scripts before deleting the folder.
 
 ---
 
@@ -185,11 +183,10 @@ Project Budget runs locally on your machine and requests only two Orca capabilit
 - **No prompt logging or external telemetry:** Antigravity hooks record only a directory, timestamp, model group, and hashed invocation identifier in `~/.orca-project-budget`. No prompts or transcripts are stored or published.
 - **Policy file:** `~/.orca-project-budget/policy.json` is written only while a Project Budget guard script is installed. A disabled or stale policy always allows requests to proceed.
 - **Guard cleanup** checks local process names and start times when older scripts may be unused. It does not read process arguments or store the process list.
-- **Codex turn interruption** uses Orca's local connection to request one history item with the current turn metadata (`agentSession.history`). The guard checks the identifiers, running state and runtime fence, and discards the response without storing or logging chat contents. It sends a turn-specific `agentSession.cancel` only after these checks pass and the project is still over budget.
-- **Codex CLI interruption** uses `terminal.list` without previews and `terminal.inspectProcess`. It reads the header and up to 4 MiB from the end of the local Codex session log to check the session ID, CLI source, turn and directory. It discards the data immediately. The only input sent through `terminal.send` is Esc. The worker clears abandoned empty locks named with a hash of the session and turn IDs.
+- **Native hook enforcement** uses the local policy and the fields supplied by the agent. The guard has no Orca socket client. The worker maps terminal IDs to workspaces through the public, read-only plugin API.
 - **Restart recovery** saves the last confirmed project allocations and hashed account identifiers in local plugin storage. When usage data is temporarily unavailable, an unexpired allocation can still enforce the current limits. A detected account switch or quota reset invalidates the old allocation. Recovery starts after the first successful measurement.
-- **Codex usage and hook status:** Uses `codex app-server` directly (no shell). Project Budget detects the installed runtime Orca is using, or uses the newest complete Orca runtime when there is no active version hint. If Orca has no usable runtime, it searches absolute `PATH` entries and standard install directories, including Windows global npm installs. This does not use Orca-managed account homes.
-- **Claude Code & Antigravity usage lookup:** Reads Orca's local endpoint and `authToken` from `orca-runtime.json` in Orca's user data folder (`ORCA_USER_DATA_PATH`, `%APPDATA%\orca` on Windows, `~/Library/Application Support/orca` on macOS, or `$XDG_CONFIG_HOME/orca` on Linux) and sends one `accounts.list` request with `refreshUsage: false` about every 30 seconds over Orca's local named pipe or Unix socket. On macOS/Linux, ownership and private permissions on the metadata file, socket, and parent folder are verified. The token is held only for that request — never stored, logged, or sent elsewhere — and no provider refresh is triggered.
+- **Codex CLI** — For the account fallback, hook approval management and Goal checks, Project Budget looks for an external CLI on absolute `PATH` entries and in standard installation directories, including global npm installations on Windows. It skips paths inside Orca's data directory. It runs `codex app-server` directly without a shell.
+- **Account usage for Codex, Claude Code and Antigravity** — The worker reads Orca's local endpointReads Orca's local endpoint and `authToken` from `orca-runtime.json` in Orca's user data folder (`ORCA_USER_DATA_PATH`, `%APPDATA%\orca` on Windows, `~/Library/Application Support/orca` on macOS, or `$XDG_CONFIG_HOME/orca` on Linux) and sends one `accounts.list` request with `refreshUsage: false` about every 30 seconds over Orca's local named pipe or Unix socket. On macOS/Linux, ownership and private permissions on the metadata file, socket, and parent folder are verified. The token is held only for that request — never stored, logged, or sent elsewhere — and no provider refresh is triggered.
 
 <details>
 <summary><strong>Upgrading from v0.8.4–v0.8.7 (Orca-managed profile cleanup note)</strong></summary>

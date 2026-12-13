@@ -383,8 +383,7 @@ export async function cleanupGuards({
     if (error.code !== 'ENOENT') throw error
     return []
   })
-  // Cancelling a CLI turn can terminate its hook before the lock's finally
-  // block runs. Only reclaim old, empty turn locks created by the guard.
+  // v0.9.4 could leave an empty turn lock behind. New guards never create these.
   for (const entry of entries) {
     if (!entry.isFile() || !/^codex-stop-[a-f0-9]{64}\.lock$/.test(entry.name)) continue
     const lock=path.join(directory,entry.name)
@@ -449,7 +448,8 @@ export async function cleanupGuards({
   }
   // Only the explicit --prune-unused command may bypass the process check.
   if (unused.size && !pruneUnused) {
-    const oldest=await getOldestStart()
+    let oldest
+    try { oldest=await getOldestStart() } catch { return keepAll() }
     if (!(oldest > lastChange+2000)) return keepAll()
   }
   if (!unused.size && !removal.raw) return keepAll()

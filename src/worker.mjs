@@ -357,11 +357,12 @@ export function start(orca, scan, writePolicy = async()=>{}, readAccount = null,
       const resets = Object.fromEntries(blockedWindows.map(([agent,w]) => [agent,w?.reset || 0]))
       return {
         path:s.path,
-        blocked:resets.codex>0,
         antigravityReset:resets.antigravity,
         resets,
         blockedMinutes:Object.fromEntries(blockedWindows.filter(([,w]) => w).map(([agent,w]) => [agent,w.minutes])),
-        agents:{claude:resets.claude>0,antigravity:resets.antigravity>0},
+        // Retire the top-level Codex flag. A cached pre-0.9.5 hook must not
+        // interpret new policy snapshots as permission to interrupt sessions.
+        agents:Object.fromEntries(blockedWindows.map(([agent,w])=>[agent,!!w])),
       }
     })})
   }

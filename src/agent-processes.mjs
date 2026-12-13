@@ -16,6 +16,8 @@ export async function oldestAgentStart() {
       $ErrorActionPreference = 'Stop'
       $oldest = [long]::MaxValue
       foreach ($p in (Get-Process)) {
+        # The Windows sandbox service has no user session or cached hook command.
+        if ($p.ProcessName -eq 'codex-windows-sandbox-service') { continue }
         if ($p.ProcessName -notmatch '^(codex(-.+)?|claude|agy|antigravity)$') { continue }
         if (!$p.StartTime) { exit 1 }
         $oldest = [Math]::Min($oldest, ([DateTimeOffset]$p.StartTime).ToUnixTimeMilliseconds())

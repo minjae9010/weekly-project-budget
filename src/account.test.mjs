@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
-import {mkdir,mkdtemp,realpath,rm,symlink,writeFile} from 'node:fs/promises'
+import {chmod,mkdir,mkdtemp,readFile,realpath,rm,symlink,writeFile} from 'node:fs/promises'
+import {createServer} from 'node:net'
+import {randomUUID} from 'node:crypto'
+import {once} from 'node:events'
 import os from 'node:os'
 import path from 'node:path'
 import {codexExecutable,readWeeklyLimit,resolveCodexSpawn} from './account.mjs'
+import {readOrcaAccountUsage} from './orca-account-usage.mjs'
 
 const windows=process.platform==='win32'
 const name=windows?'codex.exe':'codex'
@@ -20,6 +24,44 @@ async function withRoot(run) {
   }
 }
 
+test('Orca account snapshots make one fixed read-only request and never return the token',()=>withRoot(async root=>{
+  const endpoint=windows ? '\\\\.\\pipe\\orca-budget-test-'+randomUUID() : path.join(root,'orca.sock')
+  const metadata={runtimeId:randomUUID(),authToken:randomUUID(),transports:[{kind:windows?'named-pipe':'unix',endpoint}]}
+  await writeFile(path.join(root,'orca-runtime.json'),JSON.stringify(metadata),{mode:0o600})
+  const requests=[]
+  let runtimeId=metadata.runtimeId
+  const server=createServer(socket=>{
+    let buffer=''
+    socket.setEncoding('utf8')
+    socket.on('data',chunk=>{
+      buffer+=chunk
+      if(!buffer.includes('\n'))return
+      requests.push(...buffer.trim().split('\n').map(line=>JSON.parse(line)))
+      const result={rateLimits:{codex:{status:'ok',weekly:{usedPercent:25,windowMinutes:10080}}}}
+      socket.end(JSON.stringify({id:requests.at(-1).id,ok:true,result,_meta:{runtimeId}})+'\n')
+    })
+  })
+  const previous=process.env.ORCA_USER_DATA_PATH
+  try {
+    server.listen(endpoint)
+    await once(server,'listening')
+    if(!windows)await chmod(endpoint,0o600)
+    process.env.ORCA_USER_DATA_PATH=root
+    const usage=await readOrcaAccountUsage()
+    assert.equal(usage.codex.windows[0].percent,25)
+    assert.ok(!JSON.stringify(usage).includes(metadata.authToken))
+    assert.equal(requests.length,1)
+    assert.deepEqual(requests[0],{id:requests[0].id,authToken:metadata.authToken,method:'accounts.list',params:{refreshUsage:false}})
+    runtimeId=randomUUID()
+    await assert.rejects(readOrcaAccountUsage(),/Orca request failed/)
+    assert.equal(requests.length,2)
+  } finally {
+    if(previous===undefined)delete process.env.ORCA_USER_DATA_PATH
+    else process.env.ORCA_USER_DATA_PATH=previous
+    if(server.listening)await new Promise(resolve=>server.close(resolve))
+  }
+}))
+
 async function fakeCodex(dir,file=name,mode=0o700) {
   await mkdir(dir,{recursive:true})
   const bin=path.join(dir,file)
@@ -27,41 +69,25 @@ async function fakeCodex(dir,file=name,mode=0o700) {
   return bin
 }
 
-async function fakeOrcaCodex(profile,version,{complete=true}={}) {
-  const install=path.join(profile,'agent-runtimes','codex',version)
-  const bin=await fakeCodex(path.join(install,'bin'))
-  if(complete) await writeFile(path.join(install,'.install-complete.json'),'{}')
-  return bin
-}
-
-test('automatically prefers the active Orca Codex over newer cached versions and external installs',()=>withRoot(async root=>{
+test('Codex discovery ignores private runtime hints and skips all Orca profile entries on PATH',()=>withRoot(async root=>{
   const profile=path.join(root,'Orca data')
-  const active=await fakeOrcaCodex(profile,'0.9.0')
-  const latest=await fakeOrcaCodex(profile,'0.10.0')
-  await fakeOrcaCodex(profile,'0.11.0',{complete:false})
-  const newer=path.join(profile,'agent-runtimes','codex','0.12.0')
-  await mkdir(newer)
-  await writeFile(path.join(newer,'.install-complete.json'),'{}')
-  const helpers=path.join(path.dirname(path.dirname(active)),'codex-path')
-  await fakeCodex(helpers,windows?'rg.exe':'rg')
+  const managed=await fakeCodex(path.join(profile,'bin'))
   const external=await fakeCodex(path.join(root,'users-bin'))
-  const externalDir=path.dirname(external)
-  const env={[pathVar]:[externalDir,helpers].join(path.delimiter),LOCALAPPDATA:path.join(root,'local'),APPDATA:path.join(root,'roaming')}
-  assert.equal((await resolveCodexSpawn({env:{...env,CODEX_VERSION:'0.10.0'},profile})).resolved,active)
-  assert.equal((await resolveCodexSpawn({env:{...env,[pathVar]:externalDir,CODEX_VERSION:'0.9.0'},profile})).resolved,active)
-  assert.equal((await resolveCodexSpawn({env:{...env,[pathVar]:externalDir,CODEX_VERSION:'0.11.0'},profile})).resolved,latest)
-  assert.equal((await resolveCodexSpawn({env:{...env,[pathVar]:''},profile})).resolved,latest)
+  const env={[pathVar]:[path.dirname(managed),path.dirname(external)].join(path.delimiter),CODEX_VERSION:'0.10.0'}
+  const launch=await resolveCodexSpawn({env,profile})
+  assert.equal(launch.resolved,external)
+  assert.deepEqual(launch.args,[])
+  const guard=await readFile(new URL('./guard.mjs',import.meta.url),'utf8')
+  assert.doesNotMatch(guard,/agent-runtimes|CODEX_VERSION|install-complete/)
 }))
 
-test('Windows auto-detection skips redirected Orca runtimes and account binaries',{skip:!windows},()=>withRoot(async root=>{
+test('Windows Codex discovery accepts an external global npm install without shell wrappers',{skip:!windows},()=>withRoot(async root=>{
   const profile=path.join(root,'orca')
-  const managed=await fakeCodex(path.join(profile,'codex-accounts','account','home','bin'))
-  const install=path.join(profile,'agent-runtimes','codex','0.10.0')
-  await mkdir(install,{recursive:true})
-  await writeFile(path.join(install,'.install-complete.json'),'{}')
-  await symlink(path.dirname(managed),path.join(install,'bin'),'junction')
-  const env={Path:path.dirname(managed),LOCALAPPDATA:path.join(root,'local'),APPDATA:path.join(root,'roaming')}
-  await assert.rejects(resolveCodexSpawn({env,profile}),{message:'codexMissing'})
+  const dir=path.join(root,'npm')
+  const script=await fakeCodex(path.join(dir,'node_modules','@openai','codex','bin'),'codex.js')
+  const env={Path:dir,LOCALAPPDATA:path.join(root,'local'),APPDATA:path.join(root,'roaming')}
+  const options={env,profile,includeStandardDirs:false}
+  assert.deepEqual(await resolveCodexSpawn(options),{command:process.execPath,args:[script],resolved:script})
 }))
 
 test('PATH resolution skips implicit cwd, managed paths, wrappers and directories',()=>withRoot(async root=>{
@@ -77,7 +103,7 @@ test('PATH resolution skips implicit cwd, managed paths, wrappers and directorie
   await assert.rejects(codexExecutable({env:{[pathVar]:path.dirname(managed)},profile}),{message:'codexMissing'})
 }))
 
-test('falls back to PATH when Orca has no runtime and ignores legacy manual overrides',()=>withRoot(async root=>{
+test('resolves PATH entries and ignores legacy manual overrides',()=>withRoot(async root=>{
   const profile=path.join(root,'orca')
   const pathBin=await fakeCodex(path.join(root,'path'))
   const envBin=await fakeCodex(path.join(root,'env'))
@@ -109,7 +135,7 @@ test('POSIX resolver rejects regular files without execute permission',{skip:win
   await assert.rejects(codexExecutable({env:{PATH:path.dirname(file)},profile}),{message:'codexMissing'})
 }))
 
-test('versioned filenames outside Orca runtime layout are not PATH candidate names',()=>withRoot(async root=>{
+test('versioned filenames are not PATH candidate names',()=>withRoot(async root=>{
   const filename=windows?'codex-x86_64-pc-windows-msvc.exe':'codex-aarch64-apple-darwin'
   const binary=await fakeCodex(path.join(root,'dist'),filename)
   const profile=path.join(root,'orca')

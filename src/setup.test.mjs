@@ -79,7 +79,7 @@ test('installed hook commands deny the configured project, then allow it after r
     const command=(antigravity ? hooks[event][0] : hooks[event][0].hooks[0]).command
     const now=Date.now(),reset=now+60000
     const policy={enabled:true,updated:now,reset,resets:{claude:reset},
-      spaces:[{path:project,blocked:true,antigravityReset:reset,agents:{claude:true,antigravity:true}}]}
+      spaces:[{path:project,antigravityReset:reset,agents:{codex:true,claude:true,antigravity:true}}]}
     const run=(cwd,commandToRun=command,hookEventName=event)=>{
       const process=spawnSync(commandToRun,{shell:true,env,encoding:'utf8',timeout:5000,
         input:JSON.stringify({cwd,hookEventName,hook_event_name:hookEventName})})
@@ -150,7 +150,7 @@ test('upgrading two Codex hooks installs Stop and lets only goal shutdown pass t
   const now=Date.now(),cwd=path.join(home,'project')
   const env={...process.env,HOME:home,USERPROFILE:home,ORCA_STRUCTURED_SESSION:'1'}
   await writeFile(path.join(home,'.orca-project-budget','policy.json'),JSON.stringify({
-    enabled:true,updated:now,reset:now+60000,spaces:[{path:cwd,blocked:true}],
+    enabled:true,updated:now,reset:now+60000,spaces:[{path:cwd,agents:{codex:true}}],
   }))
   const run=(name,fields={})=>{
     const result=spawnSync(hooks[name].at(-1).hooks[0].command,{shell:true,env,encoding:'utf8',timeout:5000,
@@ -176,7 +176,7 @@ test('Codex Stop blocks only an active goal on the matching thread under a curre
   const threadId='01a26d26-f84f-7ba2-a59b-75f84bfe940b'
   const event={session_id:threadId,cwd}
   const now=Date.now(),policy={enabled:true,updated:now,spaces:[
-    {path:cwd,blocked:true,resets:{codex:now+60000},blockedMinutes:{codex:300}},
+    {path:cwd,agents:{codex:true},resets:{codex:now+60000},blockedMinutes:{codex:300}},
   ]}
   const env={CODEX_HOME:path.join(home,'.codex'),ORCA_STRUCTURED_SESSION:'1'}
   const calls=[]
@@ -205,7 +205,7 @@ test('Codex Stop blocks only an active goal on the matching thread under a curre
   assert.match((await stopCodexGoal(event,policy,options)).systemMessage,/Pause/)
   assert.ok(!calls.splice(0).some(call=>call[0]==='thread/goal/set'))
   for(const input of [{...policy,enabled:false},{...policy,updated:now-61000},
-    {...policy,spaces:[{path:cwd,blocked:true,resets:{codex:now}}]}]) {
+    {...policy,spaces:[{path:cwd,agents:{codex:true},resets:{codex:now}}]}]) {
     assert.equal(await stopCodexGoal(event,input,options),undefined)
   }
   assert.equal(await stopCodexGoal(event,policy,{...options,env:{}}),undefined)
@@ -218,169 +218,30 @@ test('Codex Stop blocks only an active goal on the matching thread under a curre
   assert.match(failed.systemMessage,/일시 정지/)
 }))
 
-test('Codex denies retries and interrupts only the verified running Orca turn after blocking its goal',()=>withTempHome(async home=>{
-  const cwd=path.join(home,'project'), profile=path.join(home,'orca')
-  const sessionId=randomUUID(),threadId=randomUUID(),turnId=randomUUID()
-  const env={ORCA_AGENT_SESSION_ID:sessionId,ORCA_STRUCTURED_SESSION:'1',CODEX_HOME:path.join(home,'.codex')}
-  const now=Date.now(),policy={enabled:true,updated:now,spaces:[{path:cwd,blocked:true,resets:{codex:now+60000}}]}
-  const event={session_id:threadId,turn_id:turnId,cwd,tool_name:'Bash'}
-  const current={ok:true,providerSession:{key:'session_id',id:threadId},
-    page:{sessionId,working:true,fence:7,latestTurn:{turn:{turnId,state:'running'}}}}
-  const calls=[]
-  let history=current
-  const connect=async()=>async(method,params)=>{
-    calls.push({method,params})
-    if(method==='agentSession.history')return history
-    return {ok:true,value:{cancelled:true,turnId}}
-  }
-  const withRpc=async(_home,_cwd,use)=>use(async(method,params)=>{
-    calls.push({method,params})
-    if(method==='thread/read')return {thread:{id:threadId,cwd}}
-    return {goal:{status:method==='thread/goal/get'?'active':'blocked',threadId}}
-  })
-  const opts={env,profile,connect,withRpc,reload:async()=>policy}
-  const result=await guardCodexTool(event,policy,opts)
-  assert.equal(result.hookSpecificOutput.permissionDecision,'deny')
-  assert.equal(Object.hasOwn(result,'continue'),false)
-  assert.deepEqual(calls.map(x=>x.method),['agentSession.history','thread/goal/get','thread/read','thread/goal/set','agentSession.cancel'])
-  assert.deepEqual(calls[0].params,{sessionId,direction:'tail',limit:1})
-  assert.deepEqual(calls[3].params,{threadId,status:'blocked'})
-  const {envelope,turnId:cancelled}=calls[4].params
-  assert.equal(cancelled,turnId)
-  assert.equal(envelope.sessionId,sessionId)
-  assert.equal(envelope.expectedRuntimeFence,7)
-  assert.match(envelope.clientOperationId,/^\d{13}-[a-f0-9]{32}$/)
-  assert.equal(envelope.payloadFingerprint,createHash('sha256').update(JSON.stringify({
-    fields:{turnId},method:'agentSession.cancel',sessionId,
-  })).digest('hex'))
-  calls.length=0
-  for(const mismatch of [{page:{...current.page,sessionId:randomUUID()}},{providerSession:{key:'session_id',id:randomUUID()}},
-    {page:{...current.page,working:false}},{page:{...current.page,fence:0}},
-    {page:{...current.page,latestTurn:{turn:{turnId:randomUUID(),state:'running'}}}}]){
-    history={...current,...mismatch}
-    const rejected=await guardCodexTool(event,policy,opts)
-    assert.equal(rejected.hookSpecificOutput.permissionDecision,'deny')
-    assert.match(rejected.hookSpecificOutput.permissionDecisionReason,/Do not retry/)
-    assert.deepEqual(calls.splice(0).map(x=>x.method),['agentSession.history'])
-  }
-  history=current
-  assert.equal(await guardCodexTool(event,{...policy,enabled:false},opts),undefined)
-  assert.equal(await guardCodexTool({...event,tool_name:'update_goal',tool_input:{status:'blocked'}},policy,opts),undefined)
-  const failed=await guardCodexTool(event,policy,{...opts,connect:async()=>{throw Error('unavailable')}})
-  assert.equal(failed.hookSpecificOutput.permissionDecision,'deny')
-  const terminal=await guardCodexTool(event,policy,{...opts,env:{ORCA_TERMINAL_HANDLE:'t'}})
-  assert.equal(terminal.hookSpecificOutput.permissionDecision,'deny')
-  assert.deepEqual(calls,[])
-  assert.equal(await guardCodexTool(event,policy,{...opts,reload:async()=>({...policy,enabled:false})}),undefined)
-  assert.deepEqual(calls.map(x=>x.method),['agentSession.history'])
-}))
-
-async function cliFixture(home) {
-  const cwd=path.join(home,'project'),profile=path.join(home,'orca'),directory=path.join(home,'.orca-project-budget')
-  const threadId=randomUUID(),turnId=randomUUID(),terminal='term_'+randomUUID(),incarnationId=randomUUID()
-  const pane={handle:terminal,incarnationId,tabId:randomUUID(),leafId:randomUUID(),worktreeId:'project',
-    connected:true,writable:true,orphaned:false,executionHostId:'local',agentIdentity:'codex'}
-  const env={CODEX_HOME:path.join(home,'.codex'),ORCA_TERMINAL_HANDLE:terminal,ORCA_WORKTREE_ID:pane.worktreeId,
-    ORCA_TAB_ID:pane.tabId,ORCA_PANE_KEY:pane.tabId+':'+pane.leafId}
-  const file=path.join(env.CODEX_HOME,'sessions','2026','12','13','rollout-test-'+threadId+'.jsonl')
-  const event={session_id:threadId,turn_id:turnId,transcript_path:file,cwd,tool_name:'exec_command'}
-  const now=Date.now(),policy={enabled:true,updated:now,spaces:[{path:cwd,blocked:true,resets:{codex:now+60000}}]}
-  const records=[
-    {type:'session_meta',payload:{id:threadId,source:'cli'}},
-    {type:'event_msg',payload:{type:'task_started',turn_id:turnId}},
-    {type:'turn_context',payload:{turn_id:turnId,cwd}},
-  ]
-  const save=rows=>writeFile(file,rows.map(row=>JSON.stringify(row)).join('\n')+'\n')
-  await mkdir(directory)
-  await mkdir(path.dirname(file),{recursive:true})
-  await save(records)
-  const calls=[]
-  const proc={foregroundProcess:'codex',foregroundProcessEvidence:{ptyId:terminal,ptyIncarnationId:incarnationId}}
-  const send={handle:terminal,accepted:true,writeSettlement:{outcome:'accepted'}}
-  const call=async(method,params)=>{
-    calls.push({method,params})
-    if(method==='terminal.list')return {terminals:[pane]}
-    if(method==='terminal.inspectProcess')return {process:proc}
-    if(method==='terminal.send')return {send}
-    if(method==='thread/read')return {thread:{id:threadId,cwd}}
-    if(method==='thread/goal/get'||method==='thread/goal/set')
-      return {goal:{status:method==='thread/goal/get'?'active':'blocked',threadId}}
-    throw Error('Unexpected method '+method)
-  }
-  const opts={env,profile,directory,connect:async()=>call,withRpc:async(_home,_cwd,use)=>use(call),reload:async()=>policy}
-  const run=(changes={},options={})=>guardCodexTool({...event,...changes},policy,{...opts,...options})
-  return {run,calls,env,policy,profile,terminal,incarnationId,pane,proc,send,records,save,threadId,turnId}
-}
-
-test('Codex terminal blocks the Goal before sending a single Esc for parallel denied tools',()=>withTempHome(async home=>{
-  const {run,calls,terminal,incarnationId,threadId}=await cliFixture(home)
-  const results=await Promise.all([run(),run({tool_name:'apply_patch'})])
-  for(const result of results)assert.equal(result.hookSpecificOutput.permissionDecision,'deny')
-  const sent=calls.filter(c=>c.method==='terminal.send')
-  assert.deepEqual(sent.map(c=>c.params),[{terminal,expectedIncarnationId:incarnationId,text:'\u001b',requireWriteSettlement:true}])
-  const goal=calls.find(c=>c.method==='thread/goal/set')
-  assert.deepEqual(goal.params,{threadId,status:'blocked'})
-  assert.ok(calls.indexOf(goal)<calls.indexOf(sent[0]))
-  assert.deepEqual(calls.find(c=>c.method==='terminal.inspectProcess').params,
-    {terminal,expectedIncarnationId:incarnationId,scanChildProcesses:true})
-  assert.equal(calls.some(c=>c.method.startsWith('agentSession.')),false)
-}))
-
-test('Codex terminal denies without typing in stale, remote, background or unverified sessions',()=>withTempHome(async home=>{
-  const {run,calls,env,pane,proc,records,save,send,turnId}=await cliFixture(home)
-  const denied=async(...args)=>{
-    const result=await run(...args)
+test('Codex tool denial uses only native hook output in Orca chats and terminals',()=>withTempHome(async home=>{
+  const cwd=path.join(home,'project'),now=Date.now()
+  const event={cwd,session_id:randomUUID(),turn_id:randomUUID(),tool_name:'exec_command'}
+  const policy={enabled:true,updated:now,spaces:[{path:cwd,agents:{codex:true},resets:{codex:now+60000}}]}
+  const {guard}=await agentHookDefinition('codex',home)
+  assert.doesNotMatch(guard,/node:net|authToken|orca-runtime\.json|transcript_path/)
+  for(const env of [
+    {ORCA_STRUCTURED_SESSION:'1',ORCA_AGENT_SESSION_ID:randomUUID()},
+    {ORCA_TERMINAL_HANDLE:'term_'+randomUUID(),ORCA_TAB_ID:randomUUID(),ORCA_PANE_KEY:'pane',ORCA_WORKTREE_ID:'project'},
+  ]){
+    const result=guardCodexTool(event,policy,{env})
+    assert.deepEqual(Object.keys(result),['hookSpecificOutput'])
     assert.equal(result.hookSpecificOutput.permissionDecision,'deny')
-    assert.match(result.hookSpecificOutput.permissionDecisionReason,/Do not retry/)
-    assert.ok(!calls.splice(0).some(c=>c.method==='terminal.send'))
+    assert.match(result.hookSpecificOutput.permissionDecisionReason,/End this turn now. Do not retry/)
+    const ko=guardCodexTool(event,{...policy,language:'ko'},{env})
+    assert.match(ko.hookSpecificOutput.permissionDecisionReason,/재시도하지 마세요/)
+    assert.equal(guardCodexTool(event,{...policy,enabled:false},{env}),undefined)
+    assert.equal(guardCodexTool(event,{...policy,updated:now-61000},{env}),undefined)
+    assert.equal(guardCodexTool({...event,tool_name:'update_goal',tool_input:{status:'blocked'}},policy,{env}),undefined)
   }
-  for (const changes of [{ORCA_TAB_ID:randomUUID()},{ORCA_PANE_KEY:'other'},{ORCA_WORKTREE_ID:'other'},
-    {ORCA_AGENT_SESSION_ID:randomUUID()},{ORCA_STRUCTURED_SESSION:'1'},{ORCA_TERMINAL_HANDLE:'active'}])
-    await denied({},{env:{...env,...changes}})
-  for (const changes of [{agentIdentity:'claude'},{executionHostId:'remote'},{connected:false},{writable:false},
-    {orphaned:true},{incarnationId:randomUUID()},{handle:'term_'+randomUUID()}]) {
-    const original={...pane}
-    Object.assign(pane,changes)
-    await denied()
-    Object.assign(pane,original)
-  }
-  for (const changes of [{transcript_path:undefined},{turn_id:randomUUID()},{session_id:randomUUID()},
-    {cwd:path.join(records[2].payload.cwd,'other')}])await denied(changes)
-  await denied({},{profile:env.CODEX_HOME})
-  const original={...proc}
-  for(const changes of [{foregroundProcess:'pwsh'},{foregroundProcessEvidence:null},
-    {foregroundProcessEvidence:{...original.foregroundProcessEvidence,ptyId:'other'}}]){
-    Object.assign(proc,changes)
-    await denied()
-    Object.assign(proc,original)
-  }
-  for(const type of ['task_complete','turn_aborted','task_started']){
-    await save([...records,{type:'event_msg',payload:{type,turn_id:type==='task_started'?randomUUID():turnId}}])
-    await denied()
-  }
-  await save([{...records[0],payload:{...records[0].payload,source:'exec'}},...records.slice(1)])
-  await denied()
-  await save(records)
-  send.accepted=false
-  assert.match((await run()).hookSpecificOutput.permissionDecisionReason,/Do not retry/)
-  assert.equal(calls.filter(c=>c.method==='terminal.send').length,1)
+  assert.equal(guardCodexTool(event,policy,{env:{}}),undefined)
 }))
 
-test('Codex terminal rechecks the active turn and quota after the Goal RPC',()=>withTempHome(async home=>{
-  const {run,calls,policy,records,save}=await cliFixture(home)
-  const withRpc=async()=>{
-    await save([...records,{type:'event_msg',payload:{type:'turn_aborted'}}])
-    return true
-  }
-  assert.equal((await run({},{withRpc})).hookSpecificOutput.permissionDecision,'deny')
-  await save(records)
-  let reads=0
-  const reload=async()=>++reads===1?policy:{...policy,enabled:false}
-  assert.equal(await run({},{reload,withRpc:async()=>true}),undefined)
-  assert.equal(calls.some(c=>c.method==='terminal.send'),false)
-}))
-
-test('Codex terminal automatically reclaims only stale empty turn locks',()=>withTempHome(async home=>{
+test('upgrades reclaim only stale empty turn locks from v0.9.4',()=>withTempHome(async home=>{
   const directory=path.join(home,'.orca-project-budget')
   await mkdir(directory)
   const lock=i=>path.join(directory,'codex-stop-'+String(i).repeat(64)+'.lock')
@@ -419,6 +280,9 @@ test('hook upgrades keep the commands already loaded by live chats executable',(
   assert.equal(await readFile(oldTarget,'utf8'),oldGuard)
   await removeAgentHooks('claude',options)
   assert.ok((await cleanupGuards(options)).kept.includes(oldTarget))
+  const unknown=await cleanupGuards({...options,automatic:true,getOldestStart:async()=>{throw Error('unavailable')}})
+  assert.ok(unknown.kept.includes(oldTarget))
+  assert.deepEqual(unknown.deleted,[])
   for(const agent of agents) {
     const {command}=await agentHookDefinition(agent,home)
     const result=spawnSync(command.replace(relative,oldName),{shell:true,encoding:'utf8',timeout:5000,

@@ -394,7 +394,7 @@ test('hook problems with the Codex executable or an Orca-managed home explain wh
    'budget.hookStatus':({agent})=>agent==='codex' ? {state:'unknown',installed:false,file:'f',reason:'codexMissing'}
      : {state:'missing',installed:false,file:null,reason:'orcaManagedHome'},
  }})})
- assert.ok(view.find({text:'Could not detect a Codex installation. Open Codex in Orca, then check again.'}))
+ assert.ok(view.find({text:'Codex CLI not found. Add it to PATH or review hooks with /hooks in the matching Codex session.'}))
  assert.ok(!view.find({text:'Remove hooks'}))
  await view.select({label:'Project Budget tabs'},'claude')
  assert.ok(view.find({text:/Project Budget does not change Orca-managed profiles/}))
@@ -462,7 +462,7 @@ test('approvals left after removal show only the approval guidance',async()=>{
  }})})
  await view.press({text:'Remove hooks'})
  await view.press({text:'Remove'})
- assert.ok(view.find({text:/Could not remove 2 Codex hook approval\(s\)\. Open Codex in Orca/}))
+ assert.ok(view.find({text:/Could not remove 2 Codex hook approval\(s\)\. Add the Codex CLI to PATH/}))
  assert.ok(!view.find({text:/Some hook settings could not be updated/}))
  assert.notEqual(view.find({text:/Removed Project Budget hooks from 1/})?.props.tone,'success')
  await view.unmount()
