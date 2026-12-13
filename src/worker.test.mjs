@@ -2,6 +2,152 @@ import {test,assert,mockHost,mountWorker} from 'orca/testing'
 import path from 'node:path'
 import {start,deactivate,accountRetryDelay} from './worker.mjs'
 import {reasonFor} from './guard.mjs'
+import {mock} from 'node:test'
+
+test('restarting through account and log failures retains only matching project allocations',async()=>{
+ const cwd=path.resolve('fixture'), now=Date.now(), reset=now+86400000
+ const host=mockHost({results:{'workspace.list':{workspaces:[
+   {id:'w',kind:'worktree',branch:'main',projectId:'p',name:'Work',hostId:'local',path:cwd},
+ ],truncated:false}}})
+ let mode='online',percent=36,identity='first',end=reset,worker,policy
+ const read=async()=>{
+   if(mode==='offline')throw Error('offline')
+   const usage={state:'ok',observedAt:now,windows:[{minutes:10080,percent,reset:end}]}
+   return {codex:usage,claude:usage,accountKeys:{codex:identity,claude:identity}}
+ }
+ const scan=async()=>{
+   if(mode==='broken')throw Error('logs')
+   return mode==='online' ? [{cwd,at:now-2000,reset:end,percent:0,weight:1},{cwd,at:now-1000,reset:end,percent:36,weight:20}] : []
+ }
+ const scanTokens=async(_a,_s,win)=>mode==='online'?{used:{p:20},total:20,reset:win.reset}:{used:{},total:0,reset:win.reset}
+ const module={default:o=>start(o,scan,async v=>{policy=v},null,scanTokens,read),deactivate}
+ const boot=async condition=>{
+   if(worker)await worker.deactivate()
+   mode=condition
+   worker=await mountWorker(module,{host})
+   const snapshot=await worker.request('budget.get')
+   assert.equal(snapshot.ready,true,snapshot.error)
+   return snapshot.projects[0]
+ }
+ try {
+   for (const condition of ['online','offline','broken','empty']) {
+     const p=await boot(condition)
+     assert.equal(p.used,36,condition)
+     assert.equal(p.agents.claude.used,36,condition)
+     assert.equal(policy.spaces[0].blocked,true,condition)
+     assert.equal(policy.spaces[0].agents.claude,true,condition)
+   }
+   await worker.request('budget.limit',{agent:'codex',id:'p',limit:40})
+   await worker.request('budget.toggle',{agent:'claude',value:false})
+   await boot('offline')
+   assert.equal(policy.spaces[0].blocked,false)
+   assert.equal(policy.spaces[0].agents.claude,false)
+   await worker.request('budget.toggle',{agent:'claude',value:true})
+   await worker.request('budget.limit',{agent:'codex',id:'p',limit:20})
+   percent=0
+   const zero=await boot('empty')
+   assert.equal(zero.blocked,false)
+   assert.equal(zero.agents.claude.used,0)
+   percent=36
+   end=reset+3600000
+   assert.equal((await boot('online')).blocked,true)
+   end=reset+86400000
+   const shifted=await boot('empty')
+   assert.equal(shifted.blocked,false)
+   assert.equal(shifted.agents.claude.blocked,false)
+   end=reset
+   assert.equal((await boot('online')).blocked,true)
+   identity='another'
+   const other=await boot('empty')
+   assert.equal(other.blocked,false)
+   assert.equal(other.agents.claude.blocked,false)
+ } finally {if(worker)await worker.deactivate()}
+})
+
+test('Claude retains a confirmed block through a failed poll, honors changes and expires it at reset',async()=>{
+ const now=Date.now(), reset=now+90000, cwd=path.resolve('fixture')
+ const workspace={id:'w',kind:'worktree',branch:'main',name:'Work',projectId:'p',hostId:'local',path:cwd}
+ const host=mockHost({results:{'workspace.list':{workspaces:[workspace],truncated:false}}})
+ let reads=0, policy
+ const readUsage=async()=>{
+   if (++reads>1) throw Error('temporary outage')
+   return {claude:{state:'ok',observedAt:now,windows:[{minutes:10080,reset,percent:40}]}}
+ }
+ mock.timers.enable({apis:['Date','setInterval'],now})
+ let worker
+ try {
+   worker=await mountWorker({default:o=>start(o,async()=>[],async value=>{policy=value},null,
+     async()=>({used:{p:100},total:100,reset}),readUsage),deactivate},{host})
+   const blocked=async()=> (await worker.request('budget.get')).projects[0].agents.claude.blocked
+   assert.equal(await blocked(),true)
+   mock.timers.tick(31000)
+   assert.equal(await blocked(),true)
+   assert.equal(reads,2)
+   assert.equal(policy.spaces[0].resets.claude,reset)
+   const toggle=value=>worker.request('budget.toggle',{agent:'claude',value})
+   await toggle(false)
+   assert.equal(await blocked(),false)
+   await toggle(true)
+   assert.equal(await blocked(),true)
+   mock.timers.tick(60000)
+   assert.equal(await blocked(),false)
+   assert.equal(policy.spaces[0].resets.claude,0)
+ } finally {if(worker) await worker.deactivate(); mock.timers.reset()}
+})
+
+test('Claude log failures retain the last matched split only until recovery or reset',async()=>{
+ const now=Date.now(),cwd=path.resolve('fixture'),reset=now+90000
+ const workspace={id:'w',kind:'worktree',branch:'main',name:'Work',projectId:'p',hostId:'local',path:cwd}
+ const host=mockHost({results:{'workspace.list':{workspaces:[workspace],truncated:false}}})
+ let percent=50, end=reset, failure=false, policy, worker
+ const read=async()=>({claude:{state:'ok',observedAt:Date.now(),windows:[
+   {minutes:10080,reset:end,percent},{minutes:300,reset,percent:10},
+ ]}})
+ const scan=async(_agent,_spaces,win)=>{
+   if(failure && win.minutes===10080)throw Error('offline')
+   return {used:{p:50},total:100,reset:win.reset}
+ }
+ mock.timers.enable({apis:['Date','setInterval'],now})
+ try {
+   worker=await mountWorker({default:o=>start(o,async()=>[],async value=>{policy=value},null,scan,read),deactivate},{host})
+   const project=async()=> (await worker.request('budget.get')).projects[0]
+   assert.equal((await project()).agents.claude.used,25)
+   failure=true
+   percent=10
+   mock.timers.tick(31000)
+   const stale=await project()
+   assert.deepEqual(stale.agents.claude,{used:25,limit:20,reset,blocked:true,error:'logs'})
+   assert.equal(stale.windows.claude.find(w=>w.key==='5h').used,5)
+   assert.equal(policy.spaces[0].agents.claude,true)
+   await worker.request('budget.limit',{agent:'claude',id:'p',limit:30})
+   assert.equal(policy.spaces[0].agents.claude,false)
+   await worker.request('budget.limit',{agent:'claude',id:'p',limit:20})
+   assert.equal(policy.spaces[0].agents.claude,true)
+   failure=false
+   mock.timers.tick(5000)
+   assert.deepEqual((await project()).agents.claude,{used:5,limit:20,reset,blocked:false,error:''})
+   failure=true
+   end=reset+86400000
+   mock.timers.tick(31000)
+   assert.equal((await project()).agents.claude.used,null)
+   assert.equal(policy.spaces[0].agents.claude,false)
+ } finally {if(worker)await worker.deactivate();mock.timers.reset()}
+})
+
+test('Antigravity reports weekly usage separately from a larger 5-hour window',async()=>{
+ const at=Date.now(), reset=at+86400000
+ const workspace={id:'w',kind:'worktree',branch:'main',name:'Work',projectId:'p',hostId:'local',path:path.resolve('fixture')}
+ const host=mockHost({storage:{antigravityWindows:{
+   gemini:{at,reset,percent:40,minutes:10080,projects:{p:4}},
+   'gemini:5h':{at,reset:at+3600000,percent:60,minutes:300,projects:{p:30}},
+ }},results:{'workspace.list':{workspaces:[workspace],truncated:false}}})
+ const worker=await mountWorker({default:o=>start(o,async()=>[]),deactivate},{host})
+ try {
+   const project=(await worker.request('budget.get')).projects[0]
+   assert.deepEqual(project.antigravity,{used:4,limit:20,blocked:false,reset})
+   assert.equal(project.windows.antigravity.find(w=>w.minutes===300).used,30)
+ } finally {await worker.deactivate()}
+})
 
 const accountWeek=(reset,percent)=>async()=>({claude:{state:'ok',windows:[{minutes:10080,reset,percent}]}})
 
@@ -174,8 +320,11 @@ test('removing hooks revokes Codex approvals before removing files, cleans guard
  }
  const remove=async agent=>{calls.push('remove:'+agent);return [{file:agent+'.json',removed:agent!=='antigravity'}]}
  const clean=async()=>{calls.push('clean');return {deleted:[],kept:[]}}
- const worker=await mountWorker({default:o=>start(o,async()=>[],undefined,null,null,null,undefined,async()=>[],approval,remove,clean),deactivate},{host:emptyHost()})
+ const install=async agent=>{calls.push('install:'+agent);return [{file:agent+'.json',changed:true}]}
+ const worker=await mountWorker({default:o=>start(o,async()=>[],undefined,null,null,null,undefined,install,approval,remove,clean),deactivate},{host:emptyHost()})
  try {
+   assert.deepEqual(await worker.request('budget.installHooks',{agent:'codex'}),{registered:1,failed:0})
+   assert.deepEqual(calls.splice(0),['install:codex'])
    const review=await worker.request('budget.reviewCodexHooks')
    assert.ok(review.token)
    assert.deepEqual(await worker.request('budget.removeHooks',{}),{removed:2,failed:0,revoked:2,trustLeft:0})
@@ -267,8 +416,9 @@ test('failed Codex account reads back off exponentially and report an Orca-manag
 test('reports only connected agents from Orca accounts.list and enforces per-window limits when customized',async()=>{
  const cwd=path.resolve('fixture'), now=Date.now()
  const reset5h=now+3600000, resetWeek=now+86400000
- const host=mockHost({storage:{language:'en'},results:{
+ const host=mockHost({storage:{language:'en',accountWindow:{reset:now-1,percent:45,at:now-60000}},results:{
    'workspace.list':{truncated:false,workspaces:[{id:'w',kind:'worktree',branch:'main',name:'Work',project:'Work',projectId:'p',hostId:'local',path:cwd}]},
+   'terminal.list':{terminals:[{id:'terminal-w'}],truncated:false},
  }})
  const orcaUsage=async()=>({
    connected:['claude'],
@@ -306,13 +456,25 @@ test('reports only connected agents from Orca accounts.list and enforces per-win
    })
    assert.equal(custom.projects[0].customLimits.claude,true)
    assert.equal(custom.projects[0].agents.claude.blocked,true)
-   assert.ok(reasonFor(policy,cwd,{ORCA_TERMINAL_HANDLE:'t'},now,'claude'))
+   assert.match(reasonFor(policy,cwd,{ORCA_TERMINAL_HANDLE:'t'},now,'claude'),/5-hour limit/)
+   assert.match(reasonFor({...policy,language:'ko'},cwd,{ORCA_TERMINAL_HANDLE:'t'},now,'claude'),/5시간 한도/)
+   for (const [hook, args] of [
+     ['agent.launch.before',{workspaceId:'w',workspaceKind:'worktree',command:'claude',env:{}}],
+     ['agent.prompt.before',{terminalId:'terminal-w',prompt:'fixture',inputKind:'orchestration'}],
+     ['agent.tool.before',{workspaceId:'w',tool:'fixture',input:{}}],
+   ]) assert.match(JSON.stringify(await worker.hooks.fire(hook,{agent:'claude',...args})),/5-hour limit/)
    assert.equal(reasonFor(policy,cwd,{ORCA_TERMINAL_HANDLE:'t'},reset5h,'claude'),undefined)
+   const partial=await worker.request('budget.windowLimits',{id:'p',agent:'claude',custom:true,
+     windows:{weekly:{enabled:true,limit:50}}})
+   const short=partial.projects[0].windows.claude.find(w=>w.key==='5h')
+   assert.equal(short.limit,25)
+   assert.equal(short.blocked,true)
 
    // 세부 설정을 끄면 기본 주간 한도 모드로 복귀합니다.
    const reverted=await worker.request('budget.windowLimits',{id:'p',agent:'claude',custom:false})
    assert.equal(reverted.projects[0].customLimits.claude,false)
    assert.equal(reverted.projects[0].agents.claude.blocked,false)
+   assert.equal(reverted.projects[0].windows.claude.find(w=>w.key==='5h').enabled,false)
  } finally {await worker.deactivate()}
 })
 
@@ -323,7 +485,7 @@ test('uses Orca accounts.list Codex usage without failing when codex is not on P
  }})
  const events=[
    {cwd,at:now-5000,weight:0,reset:resetWeek,percent:50},
-   {cwd,at:now-1000,weight:10,reset:resetWeek,percent:68},
+   {cwd,at:now-1000,weight:10,reset:0,percent:null},
  ]
  const orcaUsage=async()=>({
    connected:['codex'],
@@ -339,7 +501,56 @@ test('uses Orca accounts.list Codex usage without failing when codex is not on P
    assert.equal(snapshot.error,'')
    assert.equal(snapshot.account,68)
    assert.equal(snapshot.projects[0].used,18)
+   const capped=await worker.request('budget.limit',{id:'p',agent:'codex',limit:15})
+   assert.equal(capped.projects[0].blocked,true)
    assert.deepEqual(snapshot.connectedAgents,['codex'])
    assert.equal(standaloneReads,0)
  } finally {await worker.deactivate()}
+})
+
+test('a newer session reading updates the account, project and enforcement in the same Codex window',async()=>{
+ const cwd=path.resolve('fixture'), now=Date.now(), reset=now+86400000
+ const host=mockHost({results:{'workspace.list':{truncated:false,workspaces:[
+   {id:'w',kind:'worktree',branch:'main',name:'Work',projectId:'p',hostId:'local',path:cwd},
+ ]}}})
+ const events=[
+   {cwd,at:now-65000,weight:10,reset,percent:90},
+   {cwd,at:now-2000,weight:10,reset:reset+86400000,percent:80},
+   {cwd,at:now-1000,weight:10,reset,percent:40},
+   {cwd,at:now+60000,weight:10,reset,percent:70},
+ ]
+ const readUsage=async()=>({connected:['codex'],codex:{state:'ok',observedAt:now-60000,
+   windows:[{minutes:10080,reset,percent:10}]}})
+ const worker=await mountWorker({default:o=>start(o,async()=>events,async()=>{},null,null,readUsage),deactivate},{host})
+ try {
+   const snapshot=await worker.request('budget.get')
+   assert.equal(snapshot.account,40)
+   assert.equal(snapshot.accountUsage.codex.windows[0].percent,40)
+   assert.equal(snapshot.projects[0].used,30)
+   assert.equal(snapshot.projects[0].blocked,true)
+ } finally {await worker.deactivate()}
+})
+
+test('Codex connection requires a current source even while the cached budget is still valid',async()=>{
+ const now=Date.now(), cached={reset:now+86400000,percent:42,at:now-60000,minutes:10080}
+ const host=mockHost({storage:{accountWindows:{weekly:cached}},results:{
+   'workspace.list':{truncated:false,workspaces:[]},
+ }})
+ let reachable=false
+ mock.timers.enable({apis:['Date','setInterval'],now})
+ let worker
+ try {
+   worker=await mountWorker({default:o=>start(o,async()=>[],async()=>{},async()=>{
+     if (!reachable) throw Error('codexMissing')
+     return {...cached,at:Date.now()}
+   },null,async()=>({connected:['claude']})),deactivate},{host})
+   const connected=async()=>(await worker.request('budget.get')).connectedAgents
+   assert.deepEqual(await connected(),['claude'])
+   reachable=true
+   mock.timers.tick(11000)
+   assert.deepEqual(await connected(),['codex','claude'])
+   reachable=false
+   mock.timers.tick(61000)
+   assert.deepEqual(await connected(),['claude'])
+ } finally {if(worker) await worker.deactivate(); mock.timers.reset()}
 })

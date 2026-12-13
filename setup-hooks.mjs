@@ -4,6 +4,7 @@ import {hookAgents,agentHookFiles,cleanupGuards,installAgentHooks,removeAgentHoo
 import {codexHookApproval} from './src/codex-hooks.mjs'
 
 function parse(args) {
+  if(args.length===1 && args[0]==='--prune-unused') return {pruneUnused:true}
   const agents=new Set()
   const flags=new Set()
   let codexHome,codexBin
@@ -29,7 +30,12 @@ function parse(args) {
   return {remove,selected,codexHome,codexBin}
 }
 
-async function run({remove,selected,codexHome,codexBin}) {
+async function run({remove,selected,codexHome,codexBin,pruneUnused}) {
+  if(pruneUnused) {
+    const {deleted,kept}=await cleanupGuards({pruneUnused:true})
+    console.log('사용하지 않는 가드 삭제: '+deleted.length+'개, 유지: '+kept.length+'개')
+    return 0
+  }
   const extraFiles=[]
   let exit=0
   if(codexHome) {
@@ -84,6 +90,7 @@ const options=parse(process.argv.slice(2))
 if(!options){
   console.error('Usage: node setup-hooks.mjs codex|claude|antigravity [...] [--codex-home <absolute path>]')
   console.error('       node setup-hooks.mjs --remove [codex|claude|antigravity ... | --all] [--codex-home <absolute path>] [--codex-bin <absolute path>]')
+  console.error('       node setup-hooks.mjs --prune-unused')
   process.exitCode=2
 } else {
   try {

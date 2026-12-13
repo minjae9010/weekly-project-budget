@@ -1,9 +1,9 @@
 import path from 'node:path'
 import {randomUUID} from 'node:crypto'
 import {lstat,readFile,rename,unlink,writeFile} from 'node:fs/promises'
-import {antigravityJournal, antigravityPool, withJournalLock} from './guard.mjs'
+import {antigravityJournal, antigravityPool, foldPath, withJournalLock} from './guard.mjs'
 
-const normalize = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value)
+const normalize = value => foldPath(path.resolve(value))
 const journalRetention = 8 * 24 * 60 * 60 * 1000
 
 export async function readInvocations({file=antigravityJournal,now=Date.now()}={}) {
@@ -70,7 +70,8 @@ export function assignAntigravityUsage(previous, usage, invocations, spaces) {
     const sameWindow = prior && Math.abs(prior.reset - window.reset) <= 2000
     // Orca가 같은 창에서 사용률을 낮춰 보고할 수 있으므로, 프로젝트 누적치는 창이 바뀔 때만 초기화합니다.
     const projects = sameWindow ? {...prior.projects} : {}
-    const delta = sameWindow ? window.percent - prior.percent : 0
+    const peak = sameWindow ? prior.peakPercent ?? prior.percent : window.percent
+    const delta = window.percent - peak
     if (delta > 0) {
       const eligible = invocations.filter(event => event.at > (prior.since ?? prior.at) && event.at <= at &&
         (pool === 'all' || event.pool === pool))
@@ -85,7 +86,8 @@ export function assignAntigravityUsage(previous, usage, invocations, spaces) {
       }
     }
     if (next === previous) next = {...previous}
-    next[key] = {at, since:sameWindow && delta === 0 ? prior.since ?? prior.at : at,
+    next[key] = {at, since:sameWindow && window.percent === peak && prior.percent === peak ? prior.since ?? prior.at : at,
+      peakPercent:Math.max(peak, window.percent),
       reset:window.reset, percent:window.percent, minutes:window.minutes, group:window.group ?? null, projects}
   }
   return next

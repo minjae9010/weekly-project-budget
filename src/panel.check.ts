@@ -9,7 +9,7 @@ function scenario(used:number, selectedAgent:Agent='codex', hooks:HookStatus['st
     'budget.focus':()=>({id:'alpha'}),
     'budget.hookStatus':():HookStatus=>({state:hooks}),
     'budget.reviewCodexHooks':()=>({token:'t',target:'~/.orca-project-budget/guard.mjs',command:'node guard.mjs',failed:0,
-      profiles:[{file:'~/.codex/hooks.json',hooks:[{event:'UserPromptSubmit',matcher:null},{event:'PreToolUse',matcher:null}]}]}),
+      profiles:[{file:'~/.codex/hooks.json',hooks:[{event:'UserPromptSubmit',matcher:null},{event:'PreToolUse',matcher:null},{event:'Stop',matcher:null}]}]}),
     'budget.get':():Budget=>({enabledAgents:{codex:true,claude:true,antigravity:true},ready:true,error:'',reset,account:41,
       projects:[{...project,used,blocked:used>=20,agents:{claude:usage},
         antigravity:{used:24,limit:20,blocked:true,reset}}],
@@ -24,6 +24,10 @@ const settingsScenario = scenario(8.25)
 
 export default defineCheck({
   active: scenario(8.25),
+  remaining: {
+    ...settingsScenario,
+    persisted: {plugin:{accountDisplayMode:'remaining'}},
+  },
   blocked: scenario(20),
   claude: scenario(0, 'claude', 'missing'),
   antigravity: scenario(0, 'antigravity', 'unknown'),

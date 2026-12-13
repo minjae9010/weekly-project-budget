@@ -1,5 +1,16 @@
 import {assert, test} from 'orca/testing'
-import {accountUsageFrom, connectedAgentsFrom} from './orca-account-usage.mjs'
+import {accountKeysFrom, accountUsageFrom, connectedAgentsFrom} from './orca-account-usage.mjs'
+
+test('usage recovery identifies account changes without storing identifiers',()=>{
+  const keys=accountKeysFrom({codex:{activeAccountId:'active'},claude:{activeAccountId:'claude-a'}})
+  assert.match(keys.codex,/^[a-f0-9]{64}$/)
+  assert.deepEqual(accountKeysFrom({}),{})
+  const read=accountKeysFrom({rateLimits:{codex:{status:'ok',usageMetadata:{readingAccount:{accountId:'active'}}}}})
+  assert.equal(keys.codex,read.codex)
+  assert.notEqual(keys.claude,accountKeysFrom({claude:{activeAccountId:'claude-b'}}).claude)
+  const system=id=>accountKeysFrom({codex:{activeAccountId:null,systemDefault:{providerAccountId:id}}}).codex
+  assert.notEqual(system('first'),system('second'))
+})
 
 test('uses valid Orca windows, skips placeholder errors and deduplicates bucket summaries', () => {
   const now = 1000

@@ -3,6 +3,7 @@ import os from 'node:os'
 import {createReadStream} from 'node:fs'
 import {readdir,stat} from 'node:fs/promises'
 import {createInterface} from 'node:readline'
+import {foldPath} from './guard.mjs'
 
 export const tokenAgents=['claude']
 
@@ -44,15 +45,15 @@ export function tokenScanner(roots={
   claude:path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(),'.claude'),'projects')
 }){
   const cache=new Map()
-  return async function scan(agent,spaces,window,observedAt=Date.now()){
+  return async function scan(agent,spaces,window,observedAt=Date.now(),since=0){
     if(!window?.reset) return {used:{},reset:0,total:0}
     const span=(Number.isFinite(window.minutes) && window.minutes>0 ? window.minutes*60000 : week)
-    const reset=window.reset, start=reset-span
+    const reset=window.reset, start=Math.max(reset-span,since)
     const paths=[]
     const root=roots[agent]
     await collect(root,paths,(_,name)=>name.endsWith('.jsonl'))
     const active=new Set()
-    const norm=p=>process.platform==='win32'?path.resolve(p).toLowerCase():path.resolve(p)
+    const norm=p=>foldPath(path.resolve(p))
     const directories=spaces.map(s=>({...s,dir:norm(s.path)})).sort((a,b)=>b.dir.length-a.dir.length)
     const messages=new Map()
     for(const file of paths){

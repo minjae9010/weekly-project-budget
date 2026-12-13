@@ -3,6 +3,28 @@ import * as panel from './panel'
 import type { Budget } from './protocol'
 
 type HookState='missing'|'approval'|'ready'|'unknown'
+test('window details use the selected display mode and disabling every rule shows tracking only',async()=>{
+ const reset=Date.now()+86400000
+ const weekly={key:'weekly',group:null,minutes:10080,reset,limit:20,used:6,enabled:true,blocked:false}
+ const short={...weekly,key:'5h',minutes:300,used:3,enabled:false}
+ const budget:Budget={enabledAgents:{codex:true,claude:true,antigravity:true},ready:true,error:'',reset,account:40,
+   projects:[{id:'p',name:'Project',used:6,limit:20,blocked:false,customLimits:{codex:true},windows:{codex:[weekly,short]}}]}
+ const host=mockHost({requests:{'budget.focus':()=>({id:'p'}),'budget.get':()=>budget,'budget.hookStatus':()=>({state:'ready'})}})
+ const view=await mount(panel,{locale:'ko-KR',persisted:{plugin:{accountDisplayMode:'remaining'}},host})
+ try {
+   assert.equal(view.find({type:'Heading'})?.text,'14%')
+   assert.ok(view.find({text:'14% 남음 / 20%'}))
+   assert.ok(view.find({text:/3% 사용/}))
+   weekly.used=24
+   await view.post('budget.changed',structuredClone(budget))
+   assert.ok(view.find({text:'0% 남음 / 20%'}))
+   weekly.enabled=false
+   budget.projects[0].used=24
+   await view.post('budget.changed',structuredClone(budget))
+   assert.ok(view.find({role:'status',text:'집계만 켜짐'}),view.findAll({type:'Badge'}).map(b=>b.text).join(', '))
+   assert.ok(!view.find({role:'status',text:'한도 도달'}))
+ } finally {await view.unmount()}
+})
 const emptyBudget=(enabled=false):Budget=>({enabledAgents:{codex:enabled,claude:enabled,antigravity:enabled},
   ready:true,error:'',reset:0,account:null,projects:[]})
 
@@ -68,7 +90,7 @@ test('Codex approval only writes after the user reviews and confirms the shown h
    'budget.hookStatus':()=>{calls.push('status');return {state}},
    'budget.installHooks':()=>{calls.push('register');state='approval';return {registered:1,failed:0}},
    'budget.reviewCodexHooks':()=>{calls.push('review');return {token:'reviewed',target:'sample/guard.mjs',command:'node sample/guard.mjs',
-     failed:0,profiles:[{file,hooks:[{event:'UserPromptSubmit',matcher:null},{event:'PreToolUse',matcher:null}]}]}},
+     failed:0,profiles:[{file,hooks:[{event:'UserPromptSubmit',matcher:null},{event:'PreToolUse',matcher:null},{event:'Stop',matcher:null}]}]}},
    'budget.approveCodexHooks':({token})=>{calls.push(token);state='ready';return {approved:1,failed:0}},
  }})})
  assert.ok(!view.find({text:'Approve shown hooks'}))
@@ -76,7 +98,7 @@ test('Codex approval only writes after the user reviews and confirms the shown h
  assert.deepEqual(calls,['status','register','status','review'])
  assert.ok(view.find({label:'Hooks need approval'}))
  assert.ok(view.find({text:file}))
- assert.ok(view.find({text:'UserPromptSubmit, PreToolUse'}))
+ assert.ok(view.find({text:'UserPromptSubmit, PreToolUse, Stop'}))
  assert.ok(view.find({text:'node sample/guard.mjs'}))
  await view.press({text:'Approve shown hooks'})
  assert.deepEqual(calls,['status','register','status','review','reviewed','status'])
@@ -554,22 +576,43 @@ test('switches Account usage card between used and remaining quota display modes
  assert.ok(view.find({text:/Used 65%/}))
  await view.unmount()
 })
-test('the usage display setting also switches the project card between used and remaining',async()=>{
+test('the usage display setting switches both cards’ labels with the numbers and back',async()=>{
  const reset=Date.now()+86400000
  const budget:Budget={...emptyBudget(true),connectedAgents:['codex'],reset,account:79,
    projects:[{id:'p',name:'Project',used:8.75,limit:20,blocked:false}]}
- const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{
-   'budget.focus':()=>({id:'p'}),'budget.get':()=>budget,'budget.hookStatus':()=>({state:'ready'}),
- }})})
- assert.ok(view.find({text:'8.75%'}))
- assert.ok(view.find({label:'Share of project limit used'}))
- await view.select({label:'Project Budget tabs'},'settings')
- await view.select({label:'Usage display'},'remaining')
- await view.select({label:'Project Budget tabs'},'codex')
- assert.ok(view.find({text:'11.25%'}))
- assert.ok(view.find({text:'/ 20% left'}))
- assert.equal(view.find({label:'Share of project limit remaining'})?.props.value,56.25)
- assert.ok(view.find({text:'21% left'}))
- assert.deepEqual(view.errors,[])
- await view.unmount()
+ for (const [locale,tabs,display,projectUsed,projectLeft,accountUsed,accountLeft,remainingHelp,progressUsed,progressLeft,leftValue] of [
+   ['en-US','Project Budget tabs','Usage display','This project this week','Project budget left this week',
+     'Account usage','Account quota remaining','Project limit minus estimated usage.',
+     'Share of project limit used','Share of project limit remaining','21% left'],
+   ['ko-KR','Project Budget 탭','사용량 표시 방식','이번 주 프로젝트 사용량','이번 주 프로젝트 남은 한도',
+     '계정 전체 사용량','계정 전체 남은 한도','프로젝트 한도에서 추정 사용량을 뺀 값입니다.',
+     '프로젝트 한도 소진율','프로젝트 한도 잔여율','21% 남음'],
+ ]) {
+   const view=await mount(panel,{locale,host:mockHost({requests:{
+     'budget.focus':()=>({id:'p'}),'budget.get':()=>budget,'budget.hookStatus':()=>({state:'ready'}),
+   }})})
+   assert.ok(view.find({text:projectUsed}))
+   assert.equal(view.findAll({type:'Card'})[1].props.title,accountUsed)
+   assert.ok(view.find({text:'8.75%'}))
+   assert.ok(view.find({label:progressUsed}))
+   await view.select({label:tabs},'settings')
+   await view.select({label:display},'remaining')
+   await view.select({label:tabs},'codex')
+   assert.ok(view.find({text:projectLeft}))
+   assert.ok(!view.find({text:projectUsed}))
+   assert.equal(view.findAll({type:'Card'})[1].props.title,accountLeft)
+   assert.ok(view.find({text:remainingHelp}))
+   assert.ok(view.find({text:'11.25%'}))
+   assert.ok(view.find({text:'/ 20%'}))
+   assert.equal(view.find({label:progressLeft})?.props.value,56.25)
+   assert.ok(view.find({text:leftValue}))
+   await view.select({label:tabs},'settings')
+   await view.select({label:display},'used')
+   await view.select({label:tabs},'codex')
+   assert.ok(view.find({text:projectUsed}))
+   assert.equal(view.findAll({type:'Card'})[1].props.title,accountUsed)
+   assert.ok(!view.find({text:remainingHelp}))
+   assert.deepEqual(view.errors,[])
+   await view.unmount()
+ }
 })

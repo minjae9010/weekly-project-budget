@@ -14,6 +14,7 @@ test('Antigravity splits observed deltas by model pool and starts fresh after re
   const events = [
     {at:120,cwd,pool:'gemini'}, {at:130,cwd,pool:'claude-gpt'},
     {at:140,cwd:path.resolve('unmapped'),pool:'gemini'},
+    {at:165,cwd,pool:'gemini'}, {at:175,cwd,pool:'gemini'},
   ]
   const baseline=assignAntigravityUsage({},reading(50,100),events,spaces)
   assert.deepEqual(baseline.gemini.projects,{})
@@ -23,7 +24,13 @@ test('Antigravity splits observed deltas by model pool and starts fresh after re
   const corrected=assignAntigravityUsage(split,reading(57,160),events,spaces)
   assert.deepEqual(corrected.gemini.projects,{p:4})
   assert.equal(corrected.gemini.percent,57)
-  assert.deepEqual(assignAntigravityUsage(corrected,reading(0,5100,10000),events,spaces).gemini.projects,{})
+  const rebound=assignAntigravityUsage(JSON.parse(JSON.stringify(corrected)),reading(58,170),events,spaces)
+  assert.deepEqual(rebound.gemini.projects,{p:4})
+  const higher=assignAntigravityUsage(rebound,reading(60,180),events,spaces)
+  assert.deepEqual(higher.gemini.projects,{p:6})
+  const fresh=assignAntigravityUsage(higher,reading(0,5100,10000),events,spaces)
+  assert.equal(fresh.gemini.peakPercent,0)
+  assert.deepEqual(fresh.gemini.projects,{})
 })
 
 test('Antigravity tracks 5-hour and weekly windows independently per model pool', () => {
@@ -36,7 +43,7 @@ test('Antigravity tracks 5-hour and weekly windows independently per model pool'
       {percent:fiveHourPercent, minutes:300, reset:5000, group:'Gemini Models'},
     ],
   })
-  const events = [{at:120,cwd,pool:'gemini'}]
+  const events = [{at:120,cwd:path.toNamespacedPath(cwd),pool:'gemini'}]
   const base = assignAntigravityUsage({}, reading(20, 10, 100), events, spaces)
   const next = assignAntigravityUsage(base, reading(24, 30, 150), events, spaces)
   assert.deepEqual(next.gemini.projects, {p:4})
@@ -44,8 +51,8 @@ test('Antigravity tracks 5-hour and weekly windows independently per model pool'
   assert.equal(next['gemini:5h'].minutes, 300)
 })
 
-test('Antigravity denies before model invocation and before tools with its event-specific outputs', () => {
-  assert.deepEqual(denialOutput('antigravity','PreInvocation','budget reached'),{
+test('Antigravity terminates at either invocation boundary and denies tools', () => {
+  for(const event of ['PreInvocation','PostInvocation'])assert.deepEqual(denialOutput('antigravity',event,'budget reached'),{
     terminationBehavior:'terminate',injectSteps:[{errorMessage:{userMessage:'budget reached'}}],
   })
   assert.deepEqual(denialOutput('antigravity','PreToolUse','budget reached'),{decision:'deny',reason:'budget reached'})

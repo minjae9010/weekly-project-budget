@@ -17,6 +17,7 @@ test('Claude usage is deduplicated and expires with the Claude account window',a
   await writeFile(cfile,JSON.stringify(row)+'\n')
   const scan=tokenScanner({claude}),spaces=[{path:project,projectId:'p'}]
   assert.deepEqual((await scan('claude',spaces,{reset},now)).used,{p:20})
+  assert.deepEqual((await scan('claude',[{path:path.toNamespacedPath(project),projectId:'p'}],{reset},now)).used,{p:20})
   row.message.usage.output_tokens=6
   await appendFile(cfile,JSON.stringify(row)+'\n')
   assert.deepEqual((await scan('claude',spaces,{reset},now)).used,{p:23})
@@ -25,6 +26,7 @@ test('Claude usage is deduplicated and expires with the Claude account window',a
   await writeFile(path.join(claude,'copy.jsonl'),[row,elsewhere,newer].map(r=>JSON.stringify(r)).join('\n')+'\n')
   assert.deepEqual(await scan('claude',spaces,{reset},now),{used:{p:23},total:30,reset})
   assert.deepEqual(await scan('claude',spaces,{reset},now+1000),{used:{p:28},total:35,reset})
+  assert.deepEqual(await scan('claude',spaces,{reset},now+1000,now+1),{used:{p:5},total:5,reset})
   assert.deepEqual((await scan('claude',spaces,{reset:reset+7*86400000},reset+1000)).used,{})
   const policy={updated:now,enabled:true,reset:now+10000,resets:{claude:now+1000},spaces:[{path:project,blocked:false,agents:{claude:true}}]}
   assert.ok(reasonFor(policy,project,{ORCA_TERMINAL_HANDLE:'t'},now,'claude'))

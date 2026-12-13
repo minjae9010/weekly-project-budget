@@ -271,7 +271,7 @@ function AccountCard({usage, locale, percent, mode}: {
 }) {
   const t = copyFor(locale)
   const showRemaining = mode === 'remaining'
-  return <Card title={t.account}><Stack gap="md">
+  return <Card title={showRemaining ? t.accountRemaining : t.account}><Stack gap="md">
     {usage?.state === 'ok' && usage.windows.length ? usage.windows.map((window, index) => {
       const label = windowLabel(window, t)
       const remaining = Math.max(0, 100 - window.percent)
@@ -321,7 +321,9 @@ export default function Panel() {
   const agentName = providers.find(item => item.value === agent)!.label
   const weeklyShare = measured ? used : null
   const anyWindowOver = projectWindows.some(w => w.enabled && w.used !== null && w.used >= w.limit)
-  const over = anyWindowOver || (weeklyShare !== null && weeklyShare >= cap)
+  const noActiveRule = savedCustom && activeEnforcedWindows.length === 0
+  const trackingOnly = !enabled || noActiveRule
+  const over = (projectWindows.length > 0 || savedCustom) ? anyWindowOver : weeklyShare !== null && weeklyShare >= cap
   const awaitingAllocation = antigravity && !!d?.ready && !measured &&
     accountUsage?.state === 'ok' && accountUsage.windows.some(w => (w.reset ?? 0) > Date.now())
   const allProjectsShare = claude && weeklyShare !== null && d
@@ -329,7 +331,7 @@ export default function Panel() {
     : null
   const [status, tone]: [string, Tone] = !measured ? [awaitingAllocation ? t.noAllocation : t.pending, 'neutral']
     : over ? (enabled ? [t.reached, 'danger'] : [t.overTracking, 'warning'])
-    : !enabled ? [t.paused, 'neutral'] : [t.within, 'success']
+    : trackingOnly ? [t.paused, 'neutral'] : [t.within, 'success']
   const basis = codex ? t.estimated : antigravity ? t.antigravityEstimate : t.claudeEstimate
   const share = read(shareDraft)
   const sharePercent = parsePercentInput(share)
@@ -358,6 +360,10 @@ export default function Panel() {
   const showRemaining = displayMode === 'remaining'
   const projectRemaining = weeklyShare === null ? null : Math.max(0, cap - weeklyShare)
   const headline = showRemaining ? projectRemaining : weeklyShare
+  const featuredWindowLabel = featuredWindow ? windowLabel(featuredWindow, t) : null
+  const projectTitle = featuredWindowLabel
+    ? (showRemaining ? t.projectWindowRemaining.replace('{window}', featuredWindowLabel) : featuredWindowLabel)
+    : (showRemaining ? t.weeklyRemaining : t.weekly)
   const registration = read(hookResult)[agent]
   const review = read(codexReview), approval = read(codexApproval)
   const hooks = read(hookStatus)[agent]
@@ -366,18 +372,18 @@ export default function Panel() {
 
   const projectCard = p && d ? <Card><Stack gap="sm">
     <Row justify="between" align="center" gap="sm">
-      <Text weight="semibold">{featuredWindow ? windowLabel(featuredWindow, t) : t.weekly}</Text>
+      <Text weight="semibold">{projectTitle}</Text>
       <Badge tone={tone}>{status}</Badge>
     </Row>
     <Row gap="xs" align="end">
       <Heading level={1}>{headline === null ? '—' : percent(headline)}</Heading>
-      <Text size="sm" muted>/ {percent(cap)}{showRemaining ? ' ' + t.remainingTag : ''}</Text>
+      <Text size="sm" muted>/ {percent(cap)}</Text>
     </Row>
     {headline !== null
       ? <Progress label={showRemaining ? t.progressRemaining : t.progress} labelHidden
           value={Math.min(100, 100 * headline / cap)}/>
       : null}
-    <Text size="xs" muted>{measured ? basis
+    <Text size="xs" muted>{measured ? (showRemaining ? t.estimatedRemaining : basis)
       : antigravity ? (awaitingAllocation ? t.antigravityPending : t.noQuota) : codex ? t.noQuota : t.claudePending}</Text>
     <KeyValue items={[
       {label: t.allocated, value: percent(cap)},
@@ -394,10 +400,12 @@ export default function Panel() {
       <Text size="xs" weight="semibold" muted>{t.projectWindowsTitle}</Text>
       {projectWindows.map(win => {
         const winOver = win.enabled && win.used !== null && win.used >= win.limit
+        const remaining = showRemaining && win.enabled
+        const value = win.used === null ? null : remaining ? Math.max(0, win.limit - win.used) : win.used
         return <Row key={win.key} justify="between" align="center" gap="sm">
           <Text size="xs" truncate>{windowLabel(win, t)}</Text>
           <Text size="xs" tone={winOver ? (enabled ? 'danger' : 'warning') : undefined} muted={!win.enabled}>
-            {win.used === null ? '—' : percent(win.used)}
+            {value === null ? '—' : percent(value) + ' ' + (remaining ? t.remainingTag : t.usedTag)}
             {win.enabled ? ' / ' + percent(win.limit) : ' · ' + t.windowLimitOff}
           </Text>
         </Row>
@@ -481,7 +489,7 @@ export default function Panel() {
     : hooks.state === 'ready' ? <Stack gap="xs">
         <Row gap="xs" align="center">
           <Badge tone="success">{t.hooksReadyBadge}</Badge>
-          <Text size="xs" muted>{enabled ? t.hooksReadyDetail : t.hooksReadyPaused}</Text>
+          <Text size="xs" muted>{!enabled ? t.hooksReadyPaused : noActiveRule ? t.hooksNoActiveRule : t.hooksReadyDetail}</Text>
         </Row>
         {removeAgentUi}
       </Stack>

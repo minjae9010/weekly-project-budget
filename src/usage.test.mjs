@@ -3,6 +3,47 @@ import {estimate,recordAccount} from './usage.mjs'
 import path from 'node:path'
 const base=path.resolve('A'), b=path.resolve('B'), now=Date.now(), reset=now+50000
 const workspaces=[{projectId:'a',path:base},{projectId:'b',path:b}]
+test('a late poll with a different reset cannot overwrite a confirmed Codex allocation',()=>{
+ for(const [key,span] of [['weekly',7*86400000],['5h',5*3600000]]){
+   const events=[{at:now-200,cwd:path.toNamespacedPath(base),weight:5}]
+   const poll=(prev,at,percent,end)=>recordAccount(prev,{at,percent,reset:end},events,span,key)
+   const latest=poll(poll(null,now-300,10,reset),now-100,35,reset)
+   for(const different of [reset-10000,reset+10000]){
+     const stale=poll(latest,now-250,2,different)
+     assert.equal(stale,latest)
+     assert.deepEqual(estimate(events,workspaces,now,stale,span,key).used,{a:25})
+     assert.equal(poll(latest,now,2,different).reset,different)
+   }
+ }
+})
+
+test('Windows drive and UNC aliases match the nearest workspace in both directions',()=>{
+ if(process.platform!=='win32')return
+ for(const root of [base,'\\\\server\\share\\work']){
+   const nested=path.join(root,'nested')
+   for(const [dir,cwd] of [[path.toNamespacedPath(nested),nested],[nested,path.toNamespacedPath(nested)]]){
+     const spaces=[{projectId:'root',path:root},{projectId:'nested',path:dir}]
+     const events=[10,35].map((percent,i)=>({at:now-2+i,cwd:path.join(cwd,'src'),weight:1,reset,percent}))
+     assert.deepEqual(estimate(events,spaces,now).used,{nested:25})
+   }
+ }
+})
+
+test('live account polls allocate token-only intervals without double counting session readings',()=>{
+ const events=[
+   {at:now-110,cwd:b,weight:150},
+   {at:now-90,cwd:base,weight:100},
+   {at:now-50,cwd:b,weight:30},
+   {at:now-50,cwd:base,weight:10},
+ ]
+ const poll=(previous,offset,percent)=>recordAccount(previous,{at:now+offset,reset,percent},events)
+ const first=poll(null,-100,10)
+ const second=poll(first,-70,40)
+ const third=poll(second,-50,60)
+ assert.deepEqual(estimate(events,workspaces,now,third).used,{a:35,b:15})
+ assert.deepEqual(estimate([...events,{at:now-70,cwd:base,weight:0,reset,percent:40}],workspaces,now,third).used,{a:35,b:15})
+ assert.deepEqual(estimate(events,workspaces,now,poll(third,0,60)).used,{a:35,b:15})
+})
 test('splits a shared account delta and ignores an earlier window',()=>{
  const entry=(cwd,at,weight,percent)=>({cwd,at:now+at,weight,percent,reset})
  const samples=[entry(base,-3,0,30),entry(base,-2,3,30),entry(b,-1,1,34)]

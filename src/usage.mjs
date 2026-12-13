@@ -1,8 +1,9 @@
 import path from 'node:path'
 import { open, readdir, stat } from 'node:fs/promises'
+import { foldPath } from './guard.mjs'
 
 const week = 7 * 86400000
-const normalize = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value)
+const normalize = value => foldPath(path.resolve(value))
 
 // Session snapshots may round the same reset timestamp to adjacent seconds.
 const sameWindow = (a,b) => Math.abs(a-b)<=2000
@@ -16,17 +17,24 @@ function windowReading(event, windowKey) {
 }
 
 export function recordAccount(previous, reading, events, windowMs = week, windowKey = 'weekly') {
+  // A delayed poll from another reset must not replace a newer window.
+  if (previous && reading.at < previous.at) return previous
   let since=reading.reset-windowMs, baseline=null
+  let checkpoints=[]
   if(previous && sameWindow(previous.reset,reading.reset)){
-    since=previous.since; baseline=previous.baseline
+    since=previous.since ?? since; baseline=previous.baseline ?? null
     if(reading.percent<previous.percent){ since=reading.at; baseline=reading.percent }
+    else checkpoints = previous.checkpoints ?? [{at:previous.at, percent:previous.percent}]
   } else if (!previous && events.some(e=>{
     const sample = windowReading(e, windowKey)
     return e.at>=since && e.at<=reading.at && sameWindow(sample.reset,reading.reset) && sample.percent!=null && sample.percent>reading.percent+1
   })){
     since=reading.at; baseline=reading.percent
   }
-  return {...reading,since,baseline}
+  if (checkpoints.at(-1)?.percent !== reading.percent) {
+    checkpoints = [...checkpoints, {at:reading.at, percent:reading.percent}]
+  }
+  return {...reading,since,baseline,checkpoints}
 }
 
 export function estimate(events, workspaces, now = Date.now(), account = null, windowMs = week, windowKey = 'weekly') {
@@ -41,27 +49,37 @@ export function estimate(events, workspaces, now = Date.now(), account = null, w
   if (!lastReset) return { reset: 0, account: null, used: {} }
   const used = {}, pending = new Map(), byFolder = new Map()
   let previous = live?.baseline ?? null
+  // Merge account observations with session readings. Tokens at the same time as
+  // a poll belong to that poll; replaying a saved window reproduces the same split.
+  const checkpoints = live?.checkpoints ?? (live ? [live] : [])
+  let cursor = 0
+  function observe(percent) {
+    if (previous === null || percent === 0 && previous === 0) {
+      previous = percent
+      pending.clear()
+      return
+    }
+    if (percent <= previous) return
+    const weight = [...pending.values()].reduce((sum,n) => sum+n, 0)
+    for (const [project,n] of pending) if (project) used[project] = (used[project] || 0) + (percent-previous)*n/weight
+    pending.clear()
+    previous = percent
+  }
   for (const e of ordered) {
     const sample = windowReading(e, windowKey)
     if (e.at < (live?.since ?? lastReset-windowMs) || (sample.reset && !sameWindow(sample.reset,lastReset))) continue
-    if (live && (e.at>live.at || (sample.percent!=null && sample.percent>live.percent))) continue
+    if (live && e.at <= live.at && sample.percent != null && sample.percent > live.percent) continue
+    while (cursor < checkpoints.length && checkpoints[cursor].at < e.at) observe(checkpoints[cursor++].percent)
     if (!byFolder.has(e.cwd)) {
       const dir = normalize(e.cwd)
       byFolder.set(e.cwd, paths.find(w => dir === w.path || dir.startsWith(w.path.endsWith(path.sep) ? w.path : w.path + path.sep))?.id || '')
     }
     const id = byFolder.get(e.cwd)
     if (e.weight > 0) pending.set(id, (pending.get(id) || 0) + e.weight)
-    if (sample.percent == null || !sample.reset) continue
-    if (previous === null) { previous = sample.percent; pending.clear(); continue }
-    if (sample.percent <= previous) continue
-    const weight = [...pending.values()].reduce((sum,n) => sum+n, 0)
-    if (weight > 0) {
-      for (const [project,n] of pending) if (project) used[project] = (used[project] || 0) + (sample.percent-previous)*n/weight
-    }
-    pending.clear()
-    previous = sample.percent
+    if (sample.percent != null && sample.reset) observe(sample.percent)
   }
-  return { reset: lastReset, account: live?.percent ?? previous, used }
+  while (cursor < checkpoints.length) observe(checkpoints[cursor++].percent)
+  return { reset: lastReset, account: previous ?? live?.percent ?? null, used }
 }
 
 async function walk(dir, paths) {

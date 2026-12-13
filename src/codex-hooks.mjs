@@ -1,66 +1,11 @@
 import os from 'node:os'
 import path from 'node:path'
-import {spawn} from 'node:child_process'
-import {createInterface} from 'node:readline'
 import {lstat,realpath} from 'node:fs/promises'
-import {resolveCodexSpawn} from './account.mjs'
+import {foldPath,withCodex} from './guard.mjs'
 import {agentHookDefinition,agentHookFiles,isInsideProfile,readHookSettings,readRegularFile,saveChanges} from './setup.mjs'
 
-async function withCodex(home,cwd,use,codexOptions) {
-  const launch=await resolveCodexSpawn(codexOptions)
-  const child=spawn(launch.command,[...launch.args,'app-server','--listen','stdio://'],{
-    cwd,env:{...process.env,...codexOptions.env,CODEX_HOME:home},
-    stdio:['pipe','pipe','ignore'],windowsHide:true,shell:false,
-  })
-  const exited=new Promise(resolve=>child.once('close',resolve))
-  const lines=createInterface({input:child.stdout})
-  const pending=new Map()
-  let id=0, closed=false
-  function stop(error) {
-    closed=true
-    for(const reject of pending.values()) reject(error)
-    pending.clear()
-  }
-  child.once('error',stop)
-  child.stdin.on('error',stop)
-  child.once('exit',()=>stop(Error('Codex app server exited')))
-  const send=value=>child.stdin.write(JSON.stringify(value)+'\n')
-  lines.on('line',line=>{
-    let value
-    try {value=JSON.parse(line)} catch {return}
-    pending.get(value?.id)?.(value.error ? Error('Codex could not process the hook request') : null,value.result)
-  })
-  function call(method,params) {
-    if(closed) throw Error('Codex app server is not running')
-    const requestId=++id
-    return new Promise((resolve,reject)=>{
-      const finish=(error,result)=>{
-        clearTimeout(timer)
-        pending.delete(requestId)
-        if(error) reject(error)
-        else resolve(result)
-      }
-      const timer=setTimeout(()=>finish(Error('Codex hook request timed out')),4000)
-      pending.set(requestId,finish)
-      try {send({id:requestId,method,params})} catch(error) {finish(error)}
-    })
-  }
-  try {
-    await call('initialize',{clientInfo:{name:'project-budget',version:'1.0.0'}})
-    send({method:'initialized'})
-    return await use(call)
-  } finally {
-    lines.close()
-    child.kill()
-    const force=setTimeout(()=>child.kill('SIGKILL'),1000)
-    try {await exited} finally {clearTimeout(force)}
-  }
-}
-
-const events=new Map([['userPromptSubmit','UserPromptSubmit'],['preToolUse','PreToolUse']])
-const normalized=file=>process.platform==='win32'
-  ? path.resolve(file).replace(/^\\\\\?\\UNC\\/i,'\\\\').replace(/^\\\\\?\\(?=[a-z]:\\)/i,'').toLowerCase()
-  : path.resolve(file)
+const events=new Map([['userPromptSubmit','UserPromptSubmit'],['preToolUse','PreToolUse'],['stop','Stop']])
+const normalized=file=>foldPath(path.resolve(file))
 const pendingTrust=hook=>hook.trustStatus==='modified' || hook.trustStatus==='untrusted'
 const validHash=hash=>typeof hash==='string' && /^sha256:[0-9a-f]{64}$/.test(hash)
 const validKey=key=>typeof key==='string' && key.length>0 && !/[\u0000-\u001f\u007f]/.test(key)
@@ -112,8 +57,13 @@ function stateKey(key) {
 
 function ledgerEntry(item) {
   return record(item) && typeof item.codexHome==='string' && path.isAbsolute(item.codexHome) &&
+    (!Object.hasOwn(item,'pendingHash') || validHash(item.pendingHash)) &&
     validKey(item.key) && validHash(item.hash) && (!Object.hasOwn(item,'previous') || record(item.previous))
 }
+
+// A timed-out batch may have been applied. Both sides of an unresolved
+// replacement belong to this approval until Codex confirms which one won.
+const matchesApproval=(item,hash)=>!!item && validHash(hash) && (item.hash===hash || item.pendingHash===hash)
 
 export function codexHookApproval({home=os.homedir(),withRpc=withCodex,...options}={}) {
   const ledgerFile=path.join(home,'.orca-project-budget','codex-trust.json')
@@ -162,7 +112,7 @@ export function codexHookApproval({home=os.homedir(),withRpc=withCodex,...option
       const {codexHome}=await profileFor(file)
       const hooks=await rpc(codexHome,call=>matchingHooks(call,home,file,command))
       if(hooks.length!==events.size || hooks.some(hook=>!pendingTrust(hook) && hook.trustStatus!=='trusted'))
-        throw Error('Codex could not confirm both registered hooks')
+        throw Error('Codex could not confirm all registered hooks')
       const pending=hooks.filter(pendingTrust)
       const profiles=pending.length ? [{file,hooks:pending.map(hook=>({
         key:hook.key,hash:hook.currentHash,event:events.get(hook.eventName),matcher:hook.matcher,
@@ -199,19 +149,40 @@ export function codexHookApproval({home=os.homedir(),withRpc=withCodex,...option
             if(currentState!==undefined && !record(currentState)) throw Error('Codex 후크 승인 항목이 객체가 아닙니다.')
             if(currentState?.trusted_hash===hash) throw Error('Codex 후크 승인에 다른 설정이 우선합니다.')
             // 반복 승인에서는 플러그인이 처음 개입하기 전의 값을 보존한다.
-            const previous=existing && currentState?.trusted_hash===existing.hash ? existing.previous : currentState
-            const item={codexHome,key,hash,...(previous!==undefined && {previous})}
+            const replacing=matchesApproval(existing,currentState?.trusted_hash)
+            const previous=replacing ? existing.previous : currentState
+            const item={codexHome,key,...(replacing ? {hash:currentState.trusted_hash,pendingHash:hash} : {hash}),
+              ...(previous!==undefined && {previous})}
             if(index===-1) records.push(item)
             else records[index]=item
           }
           await saveLedger(original,records)
-          // 검토 화면에 표시했던 해시만 승인한다.
-          await call('config/batchWrite',{edits:[{keyPath:'hooks.state',mergeStrategy:'upsert',
-            value:Object.fromEntries(updates.map(hook=>[hook.key,{trusted_hash:hook.currentHash}]))}],
-            expectedVersion:version,reloadUserConfig:true})
-          const after=await matchingHooks(call,home,file,command)
-          if(hooks.some(({key,hash})=>!after.some(hook=>hook.key===key && hook.currentHash===hash && hook.trustStatus==='trusted')))
-            throw Error('Codex did not confirm hook approval')
+          const staged=JSON.stringify(records,null,2)+'\n'
+          const requested=new Map(updates.map(hook=>[hook.key,hook.currentHash]))
+          const settle=async actual=>{
+            const next=records.map(item=>{
+              if(normalized(item.codexHome)!==normalized(codexHome) || !requested.has(item.key) || !item.pendingHash) return item
+              const hash=actual(item.key)
+              if(!matchesApproval(item,hash)) return item
+              const {pendingHash,...confirmed}=item
+              return {...confirmed,hash}
+            })
+            if(next.some((item,i)=>item!==records[i])) await saveLedger(staged,next)
+          }
+          try {
+            await call('config/batchWrite',{edits:[{keyPath:'hooks.state',mergeStrategy:'upsert',
+              value:Object.fromEntries(updates.map(hook=>[hook.key,{trusted_hash:hook.currentHash}]))}],
+              expectedVersion:version,reloadUserConfig:true})
+            const after=await matchingHooks(call,home,file,command)
+            if(hooks.some(({key,hash})=>!after.some(hook=>hook.key===key && hook.currentHash===hash && hook.trustStatus==='trusted')))
+              throw Error('Codex did not confirm hook approval')
+          } catch(error) {
+            // If even the read-back fails, leave the two hashes on disk for revoke/retry.
+            const actual=await userLayer(call,configFile)
+            await settle(key=>own(actual.state,key)?.trusted_hash)
+            throw error
+          }
+          await settle(key=>requested.get(key))
         }
       })
       return {approved:1,failed:0}
@@ -244,7 +215,7 @@ export function codexHookApproval({home=os.homedir(),withRpc=withCodex,...option
           const edits=[]
           for(const item of entries) {
             const current=own(state,item.key)
-            if(!record(current) || current.trusted_hash!==item.hash) continue
+            if(!matchesApproval(item,current?.trusted_hash)) continue
             const keyPath=stateKey(item.key)
             const otherFields=Object.keys(current).filter(field=>field!=='trusted_hash')
             if(item.previous!==undefined) {
@@ -261,7 +232,7 @@ export function codexHookApproval({home=os.homedir(),withRpc=withCodex,...option
             await call('config/batchWrite',{edits,expectedVersion:version,reloadUserConfig:true})
             const after=await userLayer(call,configFile)
             for(const item of entries) {
-              if(own(own(after.state,item.key),'trusted_hash')===item.hash)
+              if(matchesApproval(item,own(own(after.state,item.key),'trusted_hash')))
                 throw Error('Codex 후크 승인 제거를 확인할 수 없습니다.')
             }
           }

@@ -2,10 +2,12 @@ import os from 'node:os'
 import path from 'node:path'
 import {createHash,randomUUID} from 'node:crypto'
 import {lstat,mkdir,open,readFile,readdir,realpath,rename,unlink} from 'node:fs/promises'
-import {profilePath} from './orca-account-usage.mjs'
+import {canonical,foldPath,isInsideProfile,profilePath} from './guard.mjs'
+import {oldestAgentStart} from './agent-processes.mjs'
+export {isInsideProfile}
 
 const hookEvents = {
-  codex:['UserPromptSubmit','PreToolUse'],
+  codex:['UserPromptSubmit','PreToolUse','Stop'],
   claude:['UserPromptSubmit','PreToolUse'],
   antigravity:['PreInvocation','PostInvocation','PreToolUse'],
 }
@@ -13,9 +15,6 @@ const standardHomes = {codex:'.codex',claude:'.claude',antigravity:'.gemini'}
 const homeVariables = {codex:'CODEX_HOME',claude:'CLAUDE_CONFIG_DIR',antigravity:'GEMINI_HOME'}
 const modernGuard = /^project-budget-[0-9a-f]{16}\.mjs$/
 const legacyGuard = /^weekly-budget-[0-9a-f]{16}\.cmd$/i
-const foldPath = value => process.platform === 'win32'
-  ? value.replace(/^\\\\\?\\UNC\\/i,'\\\\').replace(/^\\\\\?\\(?=[a-z]:\\)/i,'').toLowerCase()
-  : value
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 export const hookAgents = ['codex','claude','antigravity']
 
@@ -29,37 +28,14 @@ function defaultHome(agent, home, env) {
   return env[homeVariables[agent]] || path.join(home,standardHomes[agent])
 }
 
-async function canonical(target) {
-  const absolute = path.resolve(target)
-  try {
-    return await realpath(absolute)
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error
-    const parent = path.dirname(absolute)
-    return parent === absolute ? absolute : path.join(await canonical(parent),path.basename(absolute))
-  }
-}
-
-function pathContains(root, target) {
-  const relative = path.relative(foldPath(root),foldPath(target))
-  return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..'+path.sep))
-}
-
-export async function isInsideProfile(targetPath, profile=profilePath()) {
-  const target = path.resolve(targetPath)
-  const root = path.resolve(profile)
-  if (pathContains(root,target)) return true
-  // 아직 파일이 없다면 가장 가까운 기존 조상부터 링크나 정션을 해석한다.
-  const [resolvedTarget,resolvedRoot] = await Promise.all([canonical(target),canonical(root)])
-  return pathContains(resolvedRoot,resolvedTarget) || pathContains(resolvedRoot,target) ||
-    pathContains(root,resolvedTarget)
-}
-
 async function outsideProfile(file, profile) {
   if (await isInsideProfile(file,profile)) throw Error('orcaManagedHome')
 }
 
 const registryPath = home => path.join(home,'.orca-project-budget','registered-homes.json')
+const removalPath = home => path.join(home,'.orca-project-budget','pending-removal.json')
+const guardReferences = settings => (JSON.stringify(settings).match(/(?:project-budget-[0-9a-f]{16}\.mjs|weekly-budget-[0-9a-f]{16}\.cmd)/gi) ?? [])
+  .map(name=>name.toLowerCase())
 
 async function readHomes(home,profile) {
   const file=registryPath(home)
@@ -227,18 +203,15 @@ function isDirect(agent, event) {
   return agent === 'antigravity' && event !== 'PreToolUse'
 }
 
-function handlersFor(groups, direct) {
-  return direct ? groups : groups.flatMap(group=>Array.isArray(group?.hooks) ? group.hooks : [])
-}
-
-function stripOwned(groups, direct, remove) {
-  if (direct) {
-    const next = groups.filter(hook=>!remove(hook))
-    return next.length === groups.length ? groups : next
-  }
+// Older registrations can contain direct handlers or nested groups on any event.
+function stripOwned(groups, remove) {
   let changed = false
   const kept = groups.flatMap(group=>{
-    if (!Array.isArray(group?.hooks)) return [group]
+    if (!Array.isArray(group?.hooks)) {
+      if (!remove(group)) return [group]
+      changed = true
+      return []
+    }
     const hooks = group.hooks.filter(hook=>!remove(hook))
     if (hooks.length === group.hooks.length) return [group]
     changed = true
@@ -247,30 +220,53 @@ function stripOwned(groups, direct, remove) {
   return changed ? kept : groups
 }
 
-async function register(file, agent, command, directory, profile) {
-  const snapshot = await readHookSettings(file,profile)
-  const original = snapshot.raw
-  const config = parseSettings(original)
+// Both the panel check and installation reconcile a freshly parsed copy.
+// Keep a working handler in its original slot so Codex can reuse its approval key.
+function reconcileHooks(config, agent, command, directory) {
   const containerKey = agent === 'antigravity' ? 'orca-project-budget' : 'hooks'
   const eventConfig = config[containerKey] ??= {}
   if (!isRecord(eventConfig)) throw Error('후크 설정이 객체가 아닙니다.')
   let changed = false
-  for (const event of hookEvents[agent]) {
+  const required = hookEvents[agent]
+  for (const event of new Set([...required,...Object.keys(eventConfig)])) {
+    const wanted = required.includes(event)
+    const groups = eventConfig[event] ?? []
+    if (!Array.isArray(groups)) {
+      if (wanted) throw Error('후크 이벤트 설정이 배열이 아닙니다.')
+      continue
+    }
     const direct = isDirect(agent,event)
-    const groups = eventConfig[event] ??= []
-    if (!Array.isArray(groups)) throw Error('후크 이벤트 설정이 배열이 아닙니다.')
-    const owned = handlersFor(groups,direct).filter(hook=>ownsHook(hook,directory,agent))
-    const keeper = owned.find(hook=>hook.command === command) ?? owned[0]
-    if (keeper?.command === command && owned.length === 1) continue
+    const eligible = wanted ? groups.flatMap(group=>{
+      if (group?.enabled === false || group?.async || (group?.matcher && group.matcher !== '*')) return []
+      if (direct) return Array.isArray(group?.hooks) ? [] : [group]
+      return Array.isArray(group?.hooks) ? group.hooks : []
+    }).filter(hook=>hook?.type === 'command' && !hook.async && hook.enabled !== false &&
+      ownsHook(hook,directory,agent)) : []
+    const keeper = eligible.find(hook=>hook.command === command) ?? eligible[0]
+    const kept = stripOwned(groups,hook=>hook !== keeper && ownsHook(hook,directory))
+    if (kept !== groups) {
+      if (kept.length) eventConfig[event] = kept
+      else delete eventConfig[event]
+      changed = true
+    }
+    if (!wanted || keeper?.command === command) continue
     if (keeper) {
       keeper.command = command
-      eventConfig[event] = stripOwned(groups,direct,hook=>hook !== keeper && ownsHook(hook,directory,agent))
     } else {
       const handler = {type:'command',command}
-      groups.push(direct ? handler : {...(agent === 'antigravity' ? {matcher:'*'} : {}),hooks:[handler]})
+      kept.push(direct ? handler : {...(agent === 'antigravity' ? {matcher:'*'} : {}),hooks:[handler]})
+      eventConfig[event] = kept
     }
     changed = true
   }
+  return changed
+}
+
+async function register(file, agent, command, directory, profile) {
+  const snapshot = await readHookSettings(file,profile)
+  const original = snapshot.raw
+  const config = parseSettings(original)
+  const changed = reconcileHooks(config,agent,command,directory)
   if (changed) await saveChanges(file,original,encodeSettings(config,original),profile,{backup:true,snapshot})
   return changed
 }
@@ -307,12 +303,8 @@ export async function installAgentHooks(agent, options={}) {
       results.push({file,changed:false,error})
     }
   }
-  if (results.some(result=>!result.error)) {
-    try {
-      await cleanupGuards({...options,extraFiles:files})
-    } catch (error) {
-      for (const result of results) if (!result.error) result.error = error
-    }
+  if (results.length && results.every(result=>!result.error)) {
+    await pruneAfterUpgrade({...options,extraFiles:files})
   }
   return results
 }
@@ -334,7 +326,7 @@ export async function removeAgentHooks(agent, options={}) {
       if (isRecord(hooks)) {
         for (const [event,groups] of Object.entries(hooks)) {
           if (!Array.isArray(groups)) continue
-          const kept = stripOwned(groups,isDirect(agent,event),hook=>ownsHook(hook,directory))
+          const kept = stripOwned(groups,hook=>ownsHook(hook,directory))
           if (groups === kept) continue
           if (kept.length) hooks[event] = kept
           else delete hooks[event]
@@ -345,9 +337,18 @@ export async function removeAgentHooks(agent, options={}) {
       if (changed) {
         await saveChanges(file,original,encodeSettings(config,original),profile,{backup:true,snapshot})
         removed = true
+        // Keep a durable cutoff even when the last registration or its custom
+        // home disappears. Record it before dropping the home from the registry.
+        const marker=removalPath(home)
+        const before=await fileSnapshot(marker,profile,false)
+        await saveChanges(marker,before.raw,JSON.stringify({at:Date.now()}),profile,{snapshot:before})
       }
       const settingsDir=path.dirname(file)
-      await updateHome(agent,home,profile,agent==='antigravity' ? path.dirname(settingsDir) : settingsDir,false)
+      const registeredHome=agent==='antigravity' ? path.dirname(settingsDir) : settingsDir
+      // A user-defined command can continue to use the same script after the
+      // last managed handler has gone. Keep its settings visible to future sweeps.
+      const custom=foldPath(await canonical(registeredHome))!==foldPath(await canonical(path.join(home,standardHomes[agent])))
+      await updateHome(agent,home,profile,registeredHome,custom && guardReferences(config).length>0)
       results.push({file,removed})
     } catch (error) {
       results.push({file,removed,error})
@@ -356,59 +357,112 @@ export async function removeAgentHooks(agent, options={}) {
   return results
 }
 
-function commandsIn(value, visit) {
-  if (Array.isArray(value)) {
-    for (const item of value) commandsIn(item,visit)
-  } else if (isRecord(value)) {
-    if (typeof value.command === 'string') visit(value)
-    for (const item of Object.values(value)) if (item && typeof item === 'object') commandsIn(item,visit)
+function containsOwnedHook(value, directory) {
+  if (Array.isArray(value)) return value.some(item=>containsOwnedHook(item,directory))
+  return isRecord(value) && (ownsHook(value,directory) ||
+    Object.values(value).some(item=>containsOwnedHook(item,directory)))
+}
+
+// Registration has already succeeded. A failed or deferred sweep can be retried
+// by the worker without changing the registration or Codex approval state.
+export async function pruneAfterUpgrade(options={}) {
+  try {
+    return await cleanupGuards({...options,automatic:true})
+  } catch {
+    return null
   }
 }
 
-export async function cleanupGuards({home=os.homedir(),profile=profilePath(),env=process.env,extraFiles=[]}={}) {
+export async function cleanupGuards({
+  home=os.homedir(),profile=profilePath(),env=process.env,extraFiles=[],
+  pruneUnused=false,automatic=false,getOldestStart=oldestAgentStart,
+}={}) {
   const directory = path.join(home,'.orca-project-budget')
   await outsideProfile(directory,profile)
   const entries = await readdir(directory,{withFileTypes:true}).catch(error=>{
     if (error.code !== 'ENOENT') throw error
     return []
   })
+  // Cancelling a CLI turn can terminate its hook before the lock's finally
+  // block runs. Only reclaim old, empty turn locks created by the guard.
+  for (const entry of entries) {
+    if (!entry.isFile() || !/^codex-stop-[a-f0-9]{64}\.lock$/.test(entry.name)) continue
+    const lock=path.join(directory,entry.name)
+    const info=await lstat(lock).catch(()=>null)
+    if (info?.isFile() && info.size===0 && Date.now()-info.mtimeMs>60000) await unlink(lock).catch(()=>{})
+  }
   const candidates = entries.filter(entry=>modernGuard.test(entry.name) || legacyGuard.test(entry.name))
-  const result = {deleted:[],kept:[]}
-  if (!candidates.length) return result
+  const keepAll = () => ({deleted:[],kept:candidates.map(e=>path.join(directory,e.name))})
+  const marker = removalPath(home)
+  const pending = entries.some(e=>e.name===path.basename(marker))
+  if (!pending && (!candidates.length ||
+      (automatic && candidates.filter(e=>e.isFile() && modernGuard.test(e.name)).length<2))) return keepAll()
+
+  const snapshots = new Map()
   const referenced = new Set()
-  let uncertain = false
+  let lastChange = 0
+  let registered = false
   try {
+    for (const file of [registryPath(home),marker]) snapshots.set(file,await fileSnapshot(file,profile,false))
+    const removal = snapshots.get(marker)
+    if (removal.raw!==null) {
+      const {at}=JSON.parse(removal.raw)
+      if (!Number.isSafeInteger(at) || at<=0) throw Error('Invalid pending removal')
+      lastChange=Math.max(at,removal.stat.mtimeMs)
+    }
     const defaults = await Promise.all(hookAgents.map(agent=>agentHookFiles(agent,{home,profile,env,includeStandard:true})))
     for (const file of new Set([...defaults.flat(),...extraFiles])) {
       if (await isInsideProfile(file,profile)) continue
-      const {raw} = await readHookSettings(file,profile)
-      if (raw === null) continue
-      commandsIn(parseSettings(raw),hook=>{
-        const name = ownedGuard(hook,directory)
-        if (name) referenced.add(foldPath(name))
-      })
+      const snapshot = await readHookSettings(file,profile)
+      snapshots.set(file,snapshot)
+      if (snapshot.raw===null) continue
+      const settings = parseSettings(snapshot.raw)
+      for (const name of guardReferences(settings)) referenced.add(name)
+      // This also covers the gap between saving a removal and recording its cutoff.
+      lastChange = Math.max(lastChange,snapshot.stat.mtimeMs)
+      if (containsOwnedHook(settings,directory)) registered = true
     }
-  } catch {
-    // 읽지 못한 설정을 빈 설정으로 간주하면 아직 실행 중인 가드를 지울 수 있다.
-    uncertain = true
+  } catch (error) {
+    if (pruneUnused || automatic) throw error
+    return keepAll()
   }
+
+  const removal = snapshots.get(marker)
+  if (!pruneUnused) {
+    if (registered ? !automatic : !removal.raw) return keepAll()
+    if (registered) {
+      const {relative,target,guard}=await agentHookDefinition('codex',home)
+      if (!referenced.has(relative) || await readRegularFile(target)!==guard) return keepAll()
+    }
+  }
+
+  // Removal and upgrades share the same ownership checks. A filename alone
+  // is insufficient, including for legacy launchers without a verifiable hash.
+  const unused = new Map()
   for (const entry of candidates) {
+    if (!entry.isFile() || !modernGuard.test(entry.name) || referenced.has(entry.name)) continue
     const file = path.join(directory,entry.name)
-    if (uncertain || !entry.isFile() || referenced.has(foldPath(entry.name))) {
-      result.kept.push(file)
-      continue
-    }
-    await outsideProfile(file,profile)
-    try {
-      if (!(await lstat(file)).isFile()) result.kept.push(file)
-      else {
-        await unlink(file)
-        result.deleted.push(file)
-      }
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error
-    }
+    const snapshot = await fileSnapshot(file,profile,false)
+    if (snapshot.raw===null) continue
+    const hash = createHash('sha256').update(snapshot.raw).digest('hex').slice(0,16)
+    if (entry.name==='project-budget-'+hash+'.mjs') unused.set(file,snapshot)
   }
+  // Only the explicit --prune-unused command may bypass the process check.
+  if (unused.size && !pruneUnused) {
+    const oldest=await getOldestStart()
+    if (!(oldest > lastChange+2000)) return keepAll()
+  }
+  if (!unused.size && !removal.raw) return keepAll()
+  for (const [file,snapshot] of snapshots) {
+    const current = await fileSnapshot(file,profile,file!==marker && file!==registryPath(home))
+    if (!sameSnapshot(snapshot,current)) return keepAll()
+  }
+  const result={deleted:[],kept:keepAll().kept.filter(file=>!unused.has(file))}
+  for (const [file,snapshot] of unused) {
+    await saveChanges(file,snapshot.raw,null,profile,{snapshot})
+    result.deleted.push(file)
+  }
+  if (removal.raw) await saveChanges(marker,removal.raw,null,profile,{snapshot:removal})
   return result
 }
 
@@ -431,13 +485,7 @@ export async function registrationState(agent, options={}) {
       const {raw} = await readHookSettings(candidate,options.profile)
       if (raw === null) continue
       const config = parseSettings(raw)
-      const hooks = hookContainer(config,agent)
-      for (const [event,groups] of Object.entries(hooks ?? {})) {
-        if (Array.isArray(groups) && handlersFor(groups,isDirect(agent,event)).some(hook=>ownsHook(hook,directory))) {
-          installedFiles.push(candidate)
-          break
-        }
-      }
+      if (containsOwnedHook(hookContainer(config,agent),directory)) installedFiles.push(candidate)
       if (candidate === file) activeConfig = config
     } catch {
       if (candidate === file) unreadable = true
@@ -453,16 +501,10 @@ export async function registrationState(agent, options={}) {
     return {state:'unknown',...status}
   }
   if (agent === 'claude' && activeConfig.disableAllHooks === true) return {state:'unknown',...status}
-  const hooks = hookContainer(activeConfig,agent)
-  for (const event of hookEvents[agent]) {
-    const groups = hooks?.[event] ?? []
-    const direct = isDirect(agent,event)
-    if (!Array.isArray(groups)) return {state:'unknown',...status}
-    if (!handlersFor(groups,direct).some(hook=>hook?.command === command)) return {state:'missing',...status}
-    const eligible = direct ? groups : handlersFor(groups.filter(group=>!group?.matcher || group.matcher === '*'),false)
-    if (!eligible.some(hook=>hook?.type === 'command' && hook.command === command && !hook.async && hook.enabled !== false)) {
-      return {state:'unknown',...status}
-    }
+  try {
+    if (reconcileHooks(activeConfig,agent,command,directory)) return {state:'missing',...status}
+  } catch {
+    return {state:'unknown',...status}
   }
   return {state:'ready',...status}
 }

@@ -13,6 +13,18 @@ test('native chat and terminal use the nearest workspace, switch and reset',()=>
  assert.equal(reasonFor(p,root,{},now),undefined)
 })
 
+test('Claude denies the tool and stops the turn on the first over-budget call',()=>{
+ const reason='over budget'
+ for(const tool_name of ['Bash','Read','Write']){
+   assert.deepEqual(denialOutput('claude','PreToolUse',reason,{tool_name}),{
+     continue:false,stopReason:reason,
+     hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'deny',permissionDecisionReason:reason},
+   })
+ }
+ assert.deepEqual(denialOutput('claude','UserPromptSubmit',reason),{decision:'block',reason})
+ assert.deepEqual(denialOutput('antigravity','PreToolUse',reason),{decision:'deny',reason})
+})
+
 test('Codex prompt and tool hooks emit their event-specific denial formats',()=>{
  assert.deepEqual(denialOutput('codex','UserPromptSubmit','over budget'),{decision:'block',reason:'over budget'})
  assert.deepEqual(denialOutput('codex','PreToolUse','over budget'),{

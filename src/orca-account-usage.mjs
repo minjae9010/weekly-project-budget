@@ -1,8 +1,6 @@
-import {randomUUID} from 'node:crypto'
-import {lstat, readFile} from 'node:fs/promises'
-import {createConnection} from 'node:net'
-import os from 'node:os'
-import path from 'node:path'
+import {createHash} from 'node:crypto'
+import {localOrca,profilePath} from './guard.mjs'
+export {profilePath}
 
 const pendingMessage = 'Claude usage updates the next time Claude runs.'
 
@@ -67,75 +65,32 @@ export function connectedAgentsFrom(result) {
   return connected
 }
 
-export function profilePath() {
-  if (process.env.ORCA_USER_DATA_PATH) return process.env.ORCA_USER_DATA_PATH
-  if (process.platform === 'win32') return path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'orca')
-  if (process.platform === 'darwin') return path.join(os.homedir(), 'Library', 'Application Support', 'orca')
-  return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'orca')
+// Use only an opaque local key for comparing snapshots. Leave the last known
+// identity alone if an outage supplies no information about the current account.
+export function accountKeysFrom(result) {
+  const keys={}
+  for (const agent of ['codex','claude']) {
+    const provider=result?.[agent]
+    const usage=result?.rateLimits?.[agent]
+    const metadata=usage?.usageMetadata
+    const source=usage?.status==='ok' ? metadata?.readingAccount : metadata?.attemptedAccount
+    if (!source && !Object.hasOwn(provider ?? {},'activeAccountId')) continue
+    if (usage && usage.status!=='ok' && !source?.accountId && !provider?.activeAccountId) continue
+    const account=source?.accountId ?? provider?.activeAccountId ?? 'system'
+    const system=account==='system' ? provider?.systemDefault?.providerAccountId : null
+    keys[agent]=createHash('sha256').update(JSON.stringify([agent,account,system])).digest('hex')
+  }
+  return keys
 }
 
 export async function readOrcaAccountUsage() {
-  const file = path.join(profilePath(), 'orca-runtime.json')
-  if (process.platform !== 'win32') {
-    const entry = await lstat(file)
-    if (!entry.isFile() || entry.uid !== process.getuid() || (entry.mode & 0o077) !== 0) throw Error('Untrusted Orca metadata')
+  const call=await localOrca()
+  const result=await call('accounts.list',{refreshUsage:false})
+  if (!result.rateLimits) throw Error('Orca account usage is unavailable')
+  return {
+    ...accountUsageFrom(result.rateLimits),
+    codex: parseProviderUsage(result.rateLimits.codex, 'codex', Date.now()),
+    connected: connectedAgentsFrom(result),
+    accountKeys: accountKeysFrom(result),
   }
-  const metadata = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''))
-  const kind = process.platform === 'win32' ? 'named-pipe' : 'unix'
-  const endpoint = metadata.transports?.find(transport => transport.kind === kind)?.endpoint
-  if (typeof endpoint !== 'string' || typeof metadata.authToken !== 'string' || !metadata.authToken) {
-    throw Error('Local Orca connection is unavailable')
-  }
-  if (kind === 'named-pipe') {
-    if (!/^\\\\\.\\pipe\\orca[-_.]/i.test(endpoint)) throw Error('Orca endpoint is not a local pipe')
-  } else {
-    if (!path.isAbsolute(endpoint)) throw Error('Orca socket path is not absolute')
-    const [socket, folder] = await Promise.all([lstat(endpoint), lstat(path.dirname(endpoint))])
-    if (!socket.isSocket() || !folder.isDirectory() || socket.uid !== process.getuid() ||
-        folder.uid !== process.getuid() || (folder.mode & 0o077) !== 0) throw Error('Untrusted Orca socket')
-  }
-
-  return new Promise((resolve, reject) => {
-    const id = randomUUID()
-    const socket = createConnection(endpoint)
-    let pending = ''
-    function fail() {
-      reject(Error('Orca account usage is unavailable'))
-      socket.destroy()
-    }
-    const timeout = setTimeout(fail, 4000)
-    socket.setEncoding('utf8')
-    socket.once('connect', () => socket.write(JSON.stringify({
-      id, authToken: metadata.authToken, method: 'accounts.list', params: {refreshUsage: false},
-    }) + '\n'))
-    socket.once('error', fail)
-    socket.once('close', () => {
-      clearTimeout(timeout)
-      reject(Error('Orca closed the account usage connection'))
-    })
-    socket.on('data', chunk => {
-      pending += chunk
-      if (pending.length > 4 * 1024 * 1024) return fail()
-      for (let newline; (newline = pending.indexOf('\n')) !== -1;) {
-        const line = pending.slice(0, newline).trim()
-        pending = pending.slice(newline + 1)
-        if (!line) continue
-        try {
-          const response = JSON.parse(line)
-          if (response.id !== id) continue
-          if (!response.ok || !response.result?.rateLimits ||
-              (response._meta?.runtimeId && response._meta.runtimeId !== metadata.runtimeId)) return fail()
-          resolve({
-            ...accountUsageFrom(response.result.rateLimits),
-            codex: parseProviderUsage(response.result.rateLimits?.codex, 'codex', Date.now()),
-            connected: connectedAgentsFrom(response.result),
-          })
-          socket.destroy()
-          return
-        } catch {
-          return fail()
-        }
-      }
-    })
-  })
 }
